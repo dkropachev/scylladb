@@ -126,6 +126,9 @@ class raft_group0 {
     // Refers to the group 0 server, so it is cleared before the server is destroyed.
     seastar::metrics::metric_groups _server_metrics;
     void register_server_metrics(raft::server_id my_id, const raft::server& server, const raft::server_stats& stats);
+    // Aborts the group 0 raft server in the background after an unrecoverable error.
+    void abort_server_on_error(raft::group_id gid, sstring reason);
+    future<> delay_abort_server(raft::group_id gid, sstring reason);
 
     // Status of the raft group0 for monitoring.
     enum class status_for_monitoring : uint8_t {
@@ -207,13 +210,13 @@ public:
     //
     future<> setup_group0_if_exist(db::system_keyspace&, service::storage_service& ss, cql3::query_processor& qp, service::migration_manager& mm);
 
-    // Enable the in-memory state machine for group 0.
-    // This loads the persisted state (topology, schema, etc.) into memory.
-    // Must be called after all dependencies of reload_state() are initialized
-    // (e.g. CDC generation service, non-system keyspace schemas).
+    // Load the parts of the in-memory group0 state that are built from
+    // non-system table schemas (view building state, audit known tables).
+    // setup_group0_if_exist() enables the state machine before non-system
+    // keyspaces are loaded, so these parts are loaded only once they are.
     //
     // Precondition: joined_group0().
-    future<> enable_group0_state_machine();
+    future<> reload_schema_dependent_state();
 
     // Check whether the given Raft server is a member of group 0 configuration
     // according to our current knowledge.

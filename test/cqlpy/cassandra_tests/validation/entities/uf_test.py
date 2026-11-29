@@ -183,7 +183,6 @@ def sin(x):
 
 # Reproduces SCYLLADB-5169 (CREATE OR REPLACE FUNCTION should not change the
 # return type or null-input behavior)
-@pytest.mark.xfail(reason="SCYLLADB-5169")
 def testFunctionCreationAndDrop(cql, test_keyspace):
     with create_keyspace(cql, REPLICATION) as KEYSPACE_PER_TEST, create_table(cql, test_keyspace, "(key int PRIMARY KEY, d double)") as table:
         execute(cql, table, "INSERT INTO %s(key, d) VALUES (?, ?)", 1, 1.0)
@@ -581,7 +580,6 @@ def testDuplicateArgNames(cql, test_keyspace):
 
 # Reproduces SCYLLADB-5169 (CREATE OR REPLACE FUNCTION should not change the
 # return type or null-input behavior)
-@pytest.mark.xfail(reason="SCYLLADB-5169")
 def testReplaceAllowNulls(cql):
     with create_keyspace(cql, REPLICATION) as KEYSPACE:
         fNulls = createFunction(cql, KEYSPACE,
@@ -637,7 +635,7 @@ def testFunctionExecutionExceptionNet(cql, test_keyspace):
 
 # Reproduces SCYLLADB-5141 (snake_case names of native functions) and
 # SCYLLADB-5183 (an empty int value passed to a function causes a server error)
-@pytest.mark.xfail(reason="SCYLLADB-5141, SCYLLADB-5183")
+@pytest.mark.xfail(reason="SCYLLADB-5183")
 def testEmptyString(cql, test_keyspace):
     with create_keyspace(cql, REPLICATION) as KEYSPACE_PER_TEST, create_table(cql, test_keyspace, "(key int primary key, sval text, aval ascii, bval blob, empty_int int)") as table:
         execute(cql, table, "INSERT INTO %s (key, sval, aval, bval, empty_int) VALUES (?, ?, ?, ?, blob_as_int(0x))", 1, "", "", b"")
@@ -731,14 +729,17 @@ def testEmptyString(cql, test_keyspace):
         assert_rows(execute(cql, table, "SELECT " + fNameICC + "(empty_int) FROM %s"), row(0))
         assert_rows(execute(cql, table, "SELECT " + fNameICN + "(empty_int) FROM %s"), row(None))
 
-# Reproduces SCYLLADB-5165 (function names with '/', '[' or ']' should be
-# rejected)
-@pytest.mark.xfail(reason="SCYLLADB-5165")
+# Reproduces SCYLLADB-5165 (function names with '/' should be rejected)
 def testRejectInvalidFunctionNamesOnCreation(cql):
     with create_keyspace(cql, REPLICATION) as KEYSPACE_PER_TEST:
         for funcName in ["my/fancy/func", "my_other[fancy]func"]:
-            assert_invalid_message(cql, KEYSPACE_PER_TEST, f"Function name '{funcName}' is invalid",
-                                   f'CREATE OR REPLACE FUNCTION {KEYSPACE_PER_TEST}."{funcName}"(val int) ' +
-                                   "RETURNS NULL ON NULL INPUT " +
-                                   "RETURNS int " +
-                                   java_or_lua(cql, "return val;", "return val"))
+            # Scylla only forbids '/' in function names. Unlike Cassandra, it
+            # deliberately allows '[' and ']', which are safe in its encoding
+            # of a function's auth resource (test_permissions.py's
+            # test_udf_permissions_quoted_names checks such a function).
+            if '/' in funcName or not is_scylla(cql):
+                assert_invalid_message(cql, KEYSPACE_PER_TEST, f"Function name '{funcName}' is invalid",
+                                       f'CREATE OR REPLACE FUNCTION {KEYSPACE_PER_TEST}."{funcName}"(val int) ' +
+                                       "RETURNS NULL ON NULL INPUT " +
+                                       "RETURNS int " +
+                                       java_or_lua(cql, "return val;", "return val"))

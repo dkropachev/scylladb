@@ -11,12 +11,14 @@
 #include <seastar/core/rwlock.hh>
 
 #include "database_fwd.hh"
+#include "replica/compaction_group_fwd.hh"
 #include "compaction/compaction_descriptor.hh"
 #include "compaction/compaction_backlog_manager.hh"
 #include "compaction/compaction_strategy_state.hh"
 // FIXME: un-nest compaction_reenabler, so we can forward declare it and remove this include.
 #include "compaction/compaction_manager.hh"
-#include "locator/tablets.hh"
+#include "locator/tablet_types.hh"
+#include "locator/abstract_replication_strategy_fwd.hh"
 #include "replica/logstor/logstor_fwd.hh"
 #include "replica/logstor/segment_types.hh"
 #include "sstables/sstable_set.hh"
@@ -28,10 +30,6 @@
 
 namespace compaction {
 class compaction_manager;
-}
-
-namespace locator {
-class effective_replication_map;
 }
 
 namespace replica {
@@ -103,6 +101,11 @@ class compaction_group : public compaction::compaction_backlog_source {
     std::unique_ptr<compaction_group_logstor_state> _logstor_state;
 
     db::replay_position _lowest_rp;
+    // The highest replay position of the memtables of this group which were
+    // flushed to sstables. Unlike table::_highest_flushed_rp, it is updated
+    // only once the flushed sstables are on disk and in the sstable set, so a
+    // mutation of this group at or below it is in an sstable at any moment.
+    db::replay_position _highest_flushed_rp;
     friend class table;
 private:
     std::unique_ptr<compaction_group_view> make_compacting_view();
@@ -191,6 +194,12 @@ public:
         return _token_range;
     }
 
+    // The highest replay position of this group's data which is in sstables.
+    // Invalid (default-constructed) if nothing of this group was flushed yet.
+    const db::replay_position& highest_flushed_replay_position() const noexcept {
+        return _highest_flushed_rp;
+    }
+
     void set_tombstone_gc_enabled(bool tombstone_gc_enabled) noexcept {
         _tombstone_gc_enabled = tombstone_gc_enabled;
     }
@@ -268,9 +277,15 @@ public:
     size_t live_sstable_count() const noexcept;
     // Disk space used by all the storage of this group, sstables and logstor segments alike.
     uint64_t live_disk_space_used() const noexcept;
+    // The size of the data this group holds. For sstables it is the disk space of the live sstables.
+    // For logstor it is the size of the live records in the segments the group owns, without the dead
+    // records and the free space of those segments.
+    uint64_t data_size() const noexcept;
     uint64_t total_disk_space_used() const noexcept;
     // Space taken by the logstor segments this group owns. Zero for a table that doesn't use logstor.
     size_t logstor_disk_space_used() const noexcept;
+    // Record bytes of the live records in the logstor segments this group owns. Zero for a table that doesn't use logstor.
+    uint64_t logstor_live_record_bytes() const noexcept;
     // The sstable part alone, which is what table_stats caches. The logstor part is not cached,
     // see table::live_disk_space_used().
     utils::file_size_stats live_sstable_disk_space_used() const noexcept;
@@ -341,8 +356,6 @@ public:
     friend class storage_group;
 };
 
-using compaction_group_ptr = lw_shared_ptr<compaction_group>;
-using const_compaction_group_ptr = lw_shared_ptr<const compaction_group>;
 
 // The two ranges `range` will be split into, or nullopt if it cannot be split:
 // either an end of it is unbounded, so there is nothing to take a midpoint between,
@@ -402,6 +415,8 @@ public:
     compaction_group_ptr& select_compaction_group(dht::token first, dht::token last, const locator::tablet_map&) noexcept;
 
     uint64_t live_disk_space_used() const;
+    // The sum of compaction_group::data_size() over the groups of this storage group.
+    uint64_t data_size() const;
 
     void for_each_compaction_group(std::function<void(const compaction_group_ptr&)> action) const;
     utils::small_vector<compaction_group_ptr, 3> compaction_groups_immediate();
@@ -455,8 +470,6 @@ public:
     void clear_logstor_segments();
 };
 
-using storage_group_ptr = lw_shared_ptr<storage_group>;
-using storage_group_map = absl::flat_hash_map<size_t, storage_group_ptr, absl::Hash<size_t>>;
 
 class storage_group_manager {
 protected:
@@ -533,6 +546,13 @@ public:
     virtual compaction_group& compaction_group_for_key(partition_key_view key, const schema_ptr& s) const = 0;
     virtual compaction_group& compaction_group_for_sstable(const sstables::shared_sstable& sst) const = 0;
     virtual compaction_group& compaction_group_for_logstor_segment(logstor::log_segment_id seg_id, dht::token first_token, dht::token last_token) const = 0;
+    // Return the compaction group of the token, or nullptr if the tablet of the token has no
+    // replica on this shard.
+    virtual compaction_group* maybe_compaction_group_for_token(dht::token token) const = 0;
+    // Return the compaction group of the logstor segment with the token range [first_token,
+    // last_token], or nullptr if the range is in more than one tablet or if its tablet has no
+    // replica on this shard.
+    virtual compaction_group* maybe_compaction_group_for_logstor_segment(dht::token first_token, dht::token last_token) const = 0;
 
     virtual storage_group& storage_group_for_token(dht::token) const = 0;
     virtual utils::chunked_vector<storage_group_ptr> storage_groups_for_token_range(dht::token_range tr) const = 0;

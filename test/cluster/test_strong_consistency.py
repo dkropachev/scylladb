@@ -9,21 +9,23 @@ from datetime import datetime
 from typing import Tuple
 
 from test.pylib.scylla_cluster_manager import ScyllaClusterManager
-from test.pylib.util import gather_safely, wait_for, Host
-from test.cluster.util import ensure_raft_group_leader_on, new_test_keyspace, new_test_table
+from test.pylib.util import gather_safely, unique_name, wait_for, Host
+from test.cluster.util import ensure_raft_group_leader_on, get_topology_coordinator, create_new_test_keyspace, new_test_keyspace, new_test_table
 from test.pylib.internal_types import HostID, ServerInfo
-from cassandra import InvalidRequest, ReadTimeout, WriteTimeout
+from cassandra import InvalidRequest, ReadTimeout, Unavailable, WriteTimeout, WriteFailure
 from cassandra.cluster import ConsistencyLevel
-from cassandra.policies import FallthroughRetryPolicy
-from cassandra.protocol import ServerError
+from cassandra.connection import UnixSocketEndPoint
+from cassandra.policies import FallthroughRetryPolicy, WhiteListRoundRobinPolicy
 from cassandra.query import SimpleStatement, BoundStatement
 from test.pylib.tablets import get_all_tablet_replicas, get_tablet_info, get_tablet_replicas
+from test.pylib.driver_utils import safe_shutting_down
 from test.pylib.rest_client import read_barrier, ScyllaMetrics, ScyllaMetricsLine
 
 import asyncio
 import pytest
 import logging
 import time
+import uuid
 import random
 import asyncio
 
@@ -34,7 +36,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_CONFIG = {'experimental_features': ['strongly-consistent-tables']}
 DEFAULT_CMDLINE = [
         '--logger-log-level', 'sc_groups_manager=debug',
-        '--logger-log-level', 'sc_coordinator=debug'
+        '--logger-log-level', 'sc_coordinator=debug',
+        '--logger-log-level', 'sc_state_machine=debug',
+        '--logger-log-level', 'raft_groups_storage=debug'
     ]
 
 
@@ -56,11 +60,13 @@ async def wait_for_leader(manager: ScyllaClusterManager, s: ServerInfo, group_id
 
 async def collect_all_raft_state(cql, host):
     state = {}
-    rows = await cql.run_async(f"SELECT DISTINCT shard, group_id, vote_term, commit_idx FROM system.raft_groups", host=host)
+    # vote_term and snapshot_idx are regular columns and the table has no
+    # clustering key, so there is exactly one row per group.
+    rows = await cql.run_async(f"SELECT shard, group_id, vote_term, snapshot_idx FROM system.raft_groups", host=host)
     logger.info(f"Collected raft state from host {host}:")
     for row in rows:
         assert str(row.group_id) not in state, f"Duplicate raft state for group {row.group_id} shard {row.shard}"
-        state[str(row.group_id)] = (row.shard, row.vote_term, row.commit_idx)
+        state[str(row.group_id)] = (row.shard, row.vote_term, row.snapshot_idx)
     return state
 
 
@@ -68,13 +74,13 @@ async def collect_all_raft_state(cql, host):
 # - All raft groups present before an event are still present after the event.
 # - For each raft group, the shard did not change.
 # - For each raft group, vote_term did not decrease (if present).
-# - For each raft group, commit_idx did not decrease (if present).
+# - For each raft group, snapshot_idx did not decrease (if present).
 def assert_raft_state_continuity(state_before: dict, state_after: dict, context: str):
-    for group_id, (shard_before, vote_term_before, commit_idx_before) in state_before.items():
+    for group_id, (shard_before, vote_term_before, snapshot_idx_before) in state_before.items():
         assert group_id in state_after, (
             f"Raft state for group {group_id} shard {shard_before} missing after {context}."
         )
-        shard_after, vote_term_after, commit_idx_after = state_after[group_id]
+        shard_after, vote_term_after, snapshot_idx_after = state_after[group_id]
 
         assert shard_before == shard_after, (
             f"Raft state for group {group_id} changed shard from {shard_before} to {shard_after} after {context}."
@@ -86,10 +92,10 @@ def assert_raft_state_continuity(state_before: dict, state_after: dict, context:
                 f"{vote_term_before} -> {vote_term_after}."
             )
 
-        if commit_idx_before is not None:
-            assert commit_idx_after is not None and commit_idx_after >= commit_idx_before, (
-                f"commit_idx decreased for group {group_id} shard {shard_before} after {context}: "
-                f"{commit_idx_before} -> {commit_idx_after}."
+        if snapshot_idx_before is not None:
+            assert snapshot_idx_after is not None and snapshot_idx_after >= snapshot_idx_before, (
+                f"snapshot_idx decreased for group {group_id} shard {shard_before} after {context}: "
+                f"{snapshot_idx_before} -> {snapshot_idx_after}."
             )
 
 # Verify that reads and writes to raft tables for strongly consistent tablets
@@ -126,6 +132,30 @@ async def get_table_raft_group_id(manager: ScyllaClusterManager, ks: str, table:
     table_id = await manager.get_table_id(ks, table)
     rows = await manager.get_cql().run_async(f"SELECT raft_group_id FROM system.tablets where table_id = {table_id}")
     return str(rows[0].raft_group_id)
+
+async def expect_retry_before_timeout(manager: ScyllaClusterManager, server: ServerInfo, query: str,
+                                      error: type[Exception], retries_metric: str, reason: str, scale_timeout,
+                                      host: Host | None = None, consistency_level=None) -> None:
+    """Expect `query` to be retried on `server` with `reason`, and then to fail with `error`.
+    The timeout starts at 10ms to keep the test fast, and doubles while the request
+    times out before it gets to retry."""
+    async def retries() -> float:
+        metrics = await manager.metrics.query(server.ip_addr)
+        return metrics.get(retries_metric, {'reason': reason}) or 0
+
+    # One request per attempt: by default the driver may retry a read timeout.
+    no_retry = FallthroughRetryPolicy()
+    timeout_ms = scale_timeout(10)
+    while timeout_ms <= scale_timeout(5000):
+        retries_before = await retries()
+        statement = SimpleStatement(f"{query} USING TIMEOUT {timeout_ms}ms", consistency_level=consistency_level,
+                                    retry_policy=no_retry)
+        with pytest.raises(error):
+            await manager.get_cql().run_async(statement, host=host)
+        if await retries() > retries_before:
+            return
+        timeout_ms *= 2
+    pytest.fail(f"no {reason} retry counted on {server}")
 
 async def test_basic_write_read(manager: ScyllaClusterManager, build_mode: str):
 
@@ -236,7 +266,7 @@ async def test_basic_write_read(manager: ScyllaClusterManager, build_mode: str):
             non_leader_metrics_query = await manager.metrics.query(non_leader_replica_host.address)
             non_leader_metrics = {
                 'scylla_strong_consistency_coordinator_write_node_bounces': non_leader_metrics_query.get('scylla_strong_consistency_coordinator_write_node_bounces') or 0,
-                'scylla_strong_consistency_coordinator_read_latency_count': non_leader_metrics_query.get('scylla_strong_consistency_coordinator_read_latency_count', {'read_type': 'linearizable'}) or 0,
+                'scylla_strong_consistency_coordinator_read_node_bounces': non_leader_metrics_query.get('scylla_strong_consistency_coordinator_read_node_bounces') or 0,
             }
             non_replica_metrics_query = await manager.metrics.query(non_replica_host.address)
             non_replica_metrics = {
@@ -399,13 +429,16 @@ async def test_sc_multishard_metadata_reads(manager: ScyllaClusterManager):
             logger.info(f"Tablet distribution: {tablets}")
             assert set(shard for tablet in tablets for _, shard in tablet.replicas) != set([0]), "Strongly consistent tables shoud be allocated also on non-0 shards"
 
-            # Verify we have non-empty state
+            # Verify the state is non-empty. vote_term, not snapshot_idx:
+            # snapshot_idx only advances when a record is released, which needs
+            # the record's segment closed, so after a handful of small writes
+            # snapshot_idx is still 0.
             state = await collect_all_raft_state(cql, hosts[0])
             has_nonempty_state = any(
-                commit_idx is not None and commit_idx > 0
-                for _, commit_idx, _ in state.values()
+                vote_term is not None and vote_term > 0
+                for _, vote_term, _ in state.values()
             )
-            assert has_nonempty_state, "Expected at least one group to have commit_idx > 0 before crash"
+            assert has_nonempty_state, "Expected at least one group to have vote_term > 0 before crash"
 
             # Prepare the list of (shard, group_id) pairs for all tablets of the table.
             raft_partition_keys = []
@@ -415,12 +448,17 @@ async def test_sc_multishard_metadata_reads(manager: ScyllaClusterManager):
                 raft_partition_keys.append((shard, row.raft_group_id))
             assert len(raft_partition_keys) == 8, f"Expected 8 tablets, got {len(raft_partition_keys)}"
 
+            # system.raft_groups has a collection column, and a Row holding a list
+            # cannot go in a set, so compare normalized tuples instead.
+            def hashable(row):
+                return tuple(tuple(v) if isinstance(v, list) else v for v in row)
+
             # Collect raft metadata for all tablets using single-shard queries
             raft_data = {}
             for (shard, group_id) in raft_partition_keys:
-                raft_data[(shard, group_id)] = set(await cql.run_async(f"SELECT * FROM system.raft_groups WHERE shard = {shard} AND group_id = {group_id}"))
+                raft_data[(shard, group_id)] = {hashable(r) for r in await cql.run_async(f"SELECT * FROM system.raft_groups WHERE shard = {shard} AND group_id = {group_id}")}
                 # Verify that we can also obtain the same data without knowing the shard using ALLOW FILTERING
-                filtered_data = set(await cql.run_async(f"SELECT * FROM system.raft_groups WHERE group_id = {group_id} ALLOW FILTERING"))
+                filtered_data = {hashable(r) for r in await cql.run_async(f"SELECT * FROM system.raft_groups WHERE group_id = {group_id} ALLOW FILTERING")}
                 assert raft_data[(shard, group_id)] == filtered_data, f"Data mismatch for group {group_id} when read by shard vs ALLOW FILTERING: {raft_data[(shard, group_id)]} vs {filtered_data}"
 
             # Now read raft metadata using multi-shard queries and verify correctness
@@ -433,19 +471,20 @@ async def test_sc_multishard_metadata_reads(manager: ScyllaClusterManager):
                 # Instead, we read using a product of all involved shards and group_ids. This should return the same rows because every group_id
                 # is only assigned to one shard.
                 rows = await cql.run_async(f"SELECT * FROM system.raft_groups WHERE shard IN {shards} AND group_id IN ({group_ids})")
+                read_rows = {hashable(r) for r in rows}
                 for key in sample_keys:
                     for row_data in raft_data[key]:
-                        assert row_data in rows, f"Missing data for raft group {key} in multi-shard read: {row_data}"
+                        assert row_data in read_rows, f"Missing data for raft group {key} in multi-shard read: {row_data}"
                 for row in rows:
-                    assert row in raft_data[(row.shard, row.group_id)], f"Unexpected data for raft group {(row.shard, row.group_id)} in multi-shard read: {row}"
+                    assert hashable(row) in raft_data[(row.shard, row.group_id)], f"Unexpected data for raft group {(row.shard, row.group_id)} in multi-shard read: {row}"
 
             # Read ranges of partitions using TOKEN()
             for (boundary_shard, boundary_group_id) in raft_partition_keys:
                 ith_token = await cql.run_async(f"SELECT TOKEN(shard, group_id) as t FROM system.raft_groups WHERE shard = {boundary_shard} AND group_id = {boundary_group_id} LIMIT 1")
                 token_value = ith_token[0].t
-                range_below = await cql.run_async(f"SELECT * FROM system.raft_groups WHERE TOKEN(shard, group_id) <= {token_value}")
-                range_above = await cql.run_async(f"SELECT * FROM system.raft_groups WHERE TOKEN(shard, group_id) > {token_value}")
-                assert set(range_below) & set(range_above) == set(), f"Overlapping data in range reads up to and above token {token_value}"
+                range_below = {hashable(r) for r in await cql.run_async(f"SELECT * FROM system.raft_groups WHERE TOKEN(shard, group_id) <= {token_value}")}
+                range_above = {hashable(r) for r in await cql.run_async(f"SELECT * FROM system.raft_groups WHERE TOKEN(shard, group_id) > {token_value}")}
+                assert range_below & range_above == set(), f"Overlapping data in range reads up to and above token {token_value}"
                 for (shard, group_id) in raft_partition_keys:
                     for row_data in raft_data[(shard, group_id)]:
                         if shard < boundary_shard:
@@ -634,6 +673,9 @@ async def test_no_schema_when_apply_write(manager: ScyllaClusterManager):
         assert row.c == 20
         assert row.new_col == 30
 
+        metrics = await manager.metrics.query(servers[2].ip_addr)
+        assert metrics.get(f'{SC_APPLY_METRICS_PREFIX}schema_barrier_waits', {'ks': ks, 'cf': 'test'}) == 1
+
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
 async def test_old_schema_when_apply_write(manager: ScyllaClusterManager):
     servers = await manager.servers_add(2, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE, auto_rack_dc='my_dc')
@@ -686,7 +728,7 @@ async def test_forward_cql_prepared_with_bound_values(manager: ScyllaClusterMana
     Then, we execute it again and check that we used the cache
     on the leader side and that it updated the value correctly again.
     """
-    cmdline = [
+    cmdline = DEFAULT_CMDLINE + [
         '--logger-log-level', 'cql_server=trace',
         '--experimental-features', 'strongly-consistent-tables',
     ]
@@ -722,7 +764,7 @@ async def test_forward_cql_cache_invalidation(manager: ScyllaClusterManager):
     """
     Test that cql forwarding works after invalidation of prepared statement cache on schema changes.
     """
-    cmdline = [
+    cmdline = DEFAULT_CMDLINE + [
         '--logger-log-level', 'cql_server=trace',
         '--experimental-features', 'strongly-consistent-tables',
     ]
@@ -764,7 +806,7 @@ async def test_forward_cql_exception_passthrough(manager: ScyllaClusterManager):
     """
     Verify that coordinator exception returned on the target replica is correctly returned to the client.
     """
-    cmdline = [
+    cmdline = DEFAULT_CMDLINE + [
         '--logger-log-level', 'cql_server=trace',
         '--experimental-features', 'strongly-consistent-tables',
     ]
@@ -825,6 +867,47 @@ async def test_forward_cql_exception_passthrough(manager: ScyllaClusterManager):
             await manager.api.message_injection(leader_host.address, "wait_before_handling_forwarded_request")
             await manager.api.message_injection(non_leader_replica_host.address, "wait_before_handling_forwarded_request")
 
+@pytest.mark.skip_mode('release', "error injections aren't enabled in release mode")
+async def test_forward_cql_prepare_exception_passthrough(manager: ScyllaClusterManager):
+    """
+    Regression test for SCYLLADB-5549: when the target of a forwarded request has to prepare
+    the statement again and that fails, the client gets the target's error, not SERVER_ERROR.
+    """
+    cmdline = ['--logger-log-level', 'cql_server=trace']
+    target, forwarder = await manager.servers_add(2, config=DEFAULT_CONFIG, cmdline=cmdline,
+                                                  property_file=[{'dc': 'dc1', 'rack': 'rack1'}, {'dc': 'dc2', 'rack': 'rack1'}])
+    (cql, hosts) = await manager.get_ready_cql([target, forwarder])
+    target_host = next(h for h in hosts if h.address == target.rpc_address)
+    forwarder_host = next(h for h in hosts if h.address == forwarder.rpc_address)
+    # The driver's schema agreement wait would stall once the forwarding node stops applying schema changes.
+    cql.cluster.max_schema_agreement_wait = 0
+
+    ks_opts = "WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 1} AND tablets = {'initial': 1} AND consistency = 'global'"
+    async with new_test_keyspace(manager, ks_opts, host=target_host) as ks:
+        table = f"{ks}.tbl"
+        await cql.run_async(f"CREATE TABLE {table} (pk int PRIMARY KEY, v int)", host=target_host)
+        await read_barrier(manager.api, forwarder.ip_addr)
+        stmt = cql.prepare(f"INSERT INTO {table} (pk, v) VALUES (?, ?)")
+        stmt.retry_policy = FallthroughRetryPolicy()
+
+        logger.info("Drop the table while the forwarding node doesn't apply schema changes")
+        await manager.api.enable_injection(forwarder.ip_addr, "group0_state_machine::block_apply", one_shot=True)
+        try:
+            await cql.run_async(f"DROP TABLE {table}", host=target_host)
+
+            metrics = await manager.metrics.query(forwarder.ip_addr)
+            prepared_not_found_before = metrics.get('scylla_transport_requests_forwarded_prepared_not_found') or 0
+
+            with pytest.raises(InvalidRequest, match="unconfigured table"):
+                await cql.run_async(stmt, [0, 0], host=forwarder_host)
+
+            metrics = await manager.metrics.query(forwarder.ip_addr)
+            prepared_not_found_after = metrics.get('scylla_transport_requests_forwarded_prepared_not_found') or 0
+            logger.info(f"Forwarded requests whose statement was not prepared on the target: {prepared_not_found_before} -> {prepared_not_found_after}")
+            assert prepared_not_found_after > prepared_not_found_before
+        finally:
+            await manager.api.message_injection(forwarder.ip_addr, "group0_state_machine::block_apply")
+
 
 @pytest.mark.skip_mode("release", "error injections aren't enabled in release mode")
 async def test_drop_table_during_insert(manager: ScyllaClusterManager):
@@ -837,8 +920,7 @@ async def test_drop_table_during_insert(manager: ScyllaClusterManager):
     in acquire_server and abort the node."""
 
     config = {"experimental_features": ["strongly-consistent-tables"]}
-    cmdline = ["--logger-log-level", "sc_groups_manager=debug"]
-    server = await manager.server_add(config=config, cmdline=cmdline)
+    server = await manager.server_add(config=config, cmdline=DEFAULT_CMDLINE)
     (cql, hosts) = await manager.get_ready_cql([server])
 
     async with new_test_keyspace(
@@ -964,6 +1046,13 @@ async def test_timed_out_queries(manager: ScyllaClusterManager):
             for error_injection_name in write_error_injections:
                 await try_write(error_injection_name)
 
+            # The wait before acquire_server doesn't watch the deadline, and the group is already running,
+            # so that request also times out after reaching the raft group.
+            metrics = await manager.metrics.query(s1.ip_addr)
+            timeouts = {'ks': ks, 'cf': table.split('.')[-1], 'reason': 'timeout'}
+            assert metrics.get(f'{SC_REQUEST_METRICS_PREFIX}read_errors', timeouts) == 2
+            assert metrics.get(f'{SC_REQUEST_METRICS_PREFIX}write_errors', timeouts) == 2
+
             # Case 3: Batch.
             batch_stmt = f"""
                 BEGIN BATCH USING TIMEOUT 100ms
@@ -986,6 +1075,10 @@ async def test_timed_out_queries(manager: ScyllaClusterManager):
             with pytest.raises(WriteTimeout, match=f"Query timed out for {table}"):
                 await cql.run_async(f"INSERT INTO {table} (pk, v) VALUES (11, 13) USING TIMEOUT 100ms")
 
+            metrics = await manager.metrics.query(s1.ip_addr)
+            timeouts = {'ks': ks, 'cf': table.split('.')[-1], 'reason': 'timeout'}
+            assert metrics.get(f'{SC_REQUEST_METRICS_PREFIX}write_errors', timeouts) == 1
+
 
 @pytest.mark.skip_mode(mode="release", reason="error injections are not supported in release mode")
 async def test_queries_while_dropping_table(manager: ScyllaClusterManager):
@@ -999,7 +1092,7 @@ async def test_queries_while_dropping_table(manager: ScyllaClusterManager):
     immediately (no in-flight ops). On the leader, the raft server is aborted
     as part of group deletion (SCYLLADB-2080 fix), causing the paused
     operations to fail with raft::stopped_error which the coordinator converts
-    to "no such column family" / "unconfigured table".
+    to "unconfigured table".
 
     We also verify that new reads/writes after the drop are rejected
     immediately.
@@ -1082,9 +1175,9 @@ async def test_queries_while_dropping_table(manager: ScyllaClusterManager):
         # FallthroughRetryPolicy prevents a driver retry from replacing ServerError
         # with InvalidRequest from a new request.
         # Use a timeout to detect the old buggy behavior (write stuck forever).
-        missing_table_error = r"[Uu]nconfigured table|[Cc]an't find a column family|[Nn]o such column family"
+        missing_table_error = f"unconfigured table {table_name}"
         try:
-            with pytest.raises((InvalidRequest, ServerError), match=missing_table_error):
+            with pytest.raises(InvalidRequest, match=missing_table_error):
                 await asyncio.wait_for(asyncio.shield(write_fut), timeout=15)
         except asyncio.TimeoutError:
             cql.cluster.shutdown()
@@ -1094,7 +1187,7 @@ async def test_queries_while_dropping_table(manager: ScyllaClusterManager):
                         "be reached because the follower's raft group was already destroyed. "
                         "The leader should abort the raft server to unblock the write.")
 
-        with pytest.raises((InvalidRequest, ServerError), match=missing_table_error):
+        with pytest.raises(InvalidRequest, match=missing_table_error):
             await read_fut
 
 
@@ -1185,10 +1278,6 @@ async def test_queries_when_shutting_down(manager: ScyllaClusterManager, target:
             )) for follower in followers])
 
 
-@pytest.mark.skip_bug(
-    link="https://scylladb.atlassian.net/browse/SCYLLADB-1056",
-    reason="Speed up abortion of applier fiber in raft::server_impl::abort",
-)
 @pytest.mark.skip_mode(mode="release", reason="error injections are not supported in release mode")
 async def test_abort_state_machine_apply_after_dropping_table(manager: ScyllaClusterManager):
     """
@@ -1196,6 +1285,11 @@ async def test_abort_state_machine_apply_after_dropping_table(manager: ScyllaClu
     aborted when their corresponding Raft group is being removed. We test
     that by dropping the table, but it should also correspond to other cases
     like tablet migration.
+
+    apply() is made to wait for the group0 barrier, which is blocked for the
+    whole test, so it can only finish by being aborted. Removing the Raft group
+    must not wait for it: the Raft server aborts the state machine before it
+    waits for the applier fiber (SCYLLADB-1056).
 
     For a similar scenario during a node shutdown, see test_abort_state_machine_apply_during_shutdown.
     """
@@ -1217,7 +1311,7 @@ async def test_abort_state_machine_apply_after_dropping_table(manager: ScyllaClu
         manager.get_host_id(target_server.server_id)
     ])
 
-    wait_before_apply_injection = "strong_consistency_state_machine_wait_before_apply"
+    block_barrier_injection = "migration_manager_block_group0_barrier"
 
     async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 2} AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
         table_name = "my_table"
@@ -1230,41 +1324,50 @@ async def test_abort_state_machine_apply_after_dropping_table(manager: ScyllaClu
         assert leader_host_id != target_host_id
 
         await gather_safely(*[
-            manager.api.enable_injection(target_server.ip_addr, wait_before_apply_injection, one_shot=True),
+            manager.api.enable_injection(target_server.ip_addr, block_barrier_injection, one_shot=True),
             manager.api.enable_injection(target_server.ip_addr, "sc_state_machine_return_empty_schema", one_shot=True)
         ])
 
         log = await manager.server_open_log(target_server.server_id)
-
-        # We won't wait for the follower to apply the state, so we can await this right away.
-        await cql.run_async(f"INSERT INTO {table} (pk, v) VALUES (0, 13)", host=leader_host)
-
-        await manager.api.wait_for_injection_enter(target_server.ip_addr, wait_before_apply_injection)
         mark = await log.mark()
 
-        await cql.run_async(f"DROP TABLE {table}")
-        # Wait until the Raft group has started being removed.
-        await log.wait_for(rf"schedule_raft_group_deletion\(\): starting aborting raft server for group id {group_id}", from_mark=mark)
-        mark = await log.mark()
+        try:
+            # We won't wait for the follower to apply the state, so we can await this right away.
+            await cql.run_async(f"INSERT INTO {table} (pk, v) VALUES (0, 13)", host=leader_host)
 
-        # At this point, the Raft server should already be getting aborted,
-        # so we can resume state_machine::apply.
-        await manager.api.message_injection(target_server.ip_addr, wait_before_apply_injection)
-        # Verify that state_machine::apply was really aborted.
-        await log.wait_for(rf"apply\(\): execution for tablet \S+, group_id={group_id} aborted", from_mark=mark)
+            # The follower doesn't find the schema of the mutation, so apply()
+            # waits for the group0 barrier, which is blocked.
+            await log.wait_for(rf"apply\(\): waiting for the group0 barrier for tablet \S+, group_id={group_id}",
+                               from_mark=mark)
+            await manager.api.wait_for_injection_enter(target_server.ip_addr, block_barrier_injection)
+            mark = await log.mark()
+
+            # Coordinated by the leader: nothing on the target may need the
+            # blocked barrier to drop the table.
+            await cql.run_async(f"DROP TABLE {table}", host=leader_host)
+            # Verify that state_machine::apply was really aborted.
+            await log.wait_for(rf"apply\(\): execution for tablet \S+, group_id={group_id} aborted",
+                               from_mark=mark, timeout=120)
+            # And that the removal of the Raft group finished, still with the
+            # barrier blocked.
+            await log.wait_for(rf"schedule_raft_group_deletion\(\): raft server for group id {group_id} is destroyed",
+                               from_mark=mark, timeout=120)
+        finally:
+            # A shutdown waits for the group0 barrier.
+            await manager.api.message_injection(target_server.ip_addr, block_barrier_injection)
+            await manager.api.disable_injection(target_server.ip_addr, block_barrier_injection)
 
 
-@pytest.mark.skip_bug(
-    link="https://scylladb.atlassian.net/browse/SCYLLADB-1056",
-    reason="Speed up abortion of applier fiber in raft::server_impl::abort",
-)
 @pytest.mark.skip_mode(mode="release", reason="error injections are not supported in release mode")
 async def test_abort_state_machine_apply_during_shutdown(manager: ScyllaClusterManager):
     """
     This test verifies that ongoing executions of state_machine::apply are
-    aborted when a node is shutting down.
+    aborted when a node is shutting down. The resumed apply() needs the group0
+    barrier, so the shutdown must stop the Raft group before it stops the barrier.
 
     For a similar scenario after dropping a table, see test_abort_state_machine_apply_after_dropping_table.
+
+    Reproduces SCYLLADB-4459.
     """
 
     cmdline = DEFAULT_CMDLINE + ["--logger-log-level", "sc_state_machine=debug:raft=debug"]
@@ -1310,15 +1413,19 @@ async def test_abort_state_machine_apply_during_shutdown(manager: ScyllaClusterM
         mark = await log.mark()
 
         stop_task = asyncio.create_task(manager.server_stop_gracefully(target_server.server_id))
-        # Wait until the Raft group has started being removed.
-        await log.wait_for(rf"schedule_raft_group_deletion\(\): starting aborting raft server for group id {group_id}", from_mark=mark)
-        mark = await log.mark()
+        try:
+            # Wait until the Raft group has started being removed.
+            await log.wait_for(rf"schedule_raft_group_deletion\(\): group id {group_id}: starting", from_mark=mark)
+            mark = await log.mark()
+        finally:
+            # At this point, the Raft server should already be getting aborted,
+            # so we can resume state_machine::apply. If the wait failed, resume it
+            # anyway, so that the shutdown does not wait for it.
+            await manager.api.message_injection(target_server.ip_addr, wait_before_apply_injection)
 
-        # At this point, the Raft server should already be getting aborted,
-        # so we can resume state_machine::apply.
-        await manager.api.message_injection(target_server.ip_addr, wait_before_apply_injection)
-        # Verify that state_machine::apply was really aborted.
-        await log.wait_for(rf"apply\(\): execution for tablet \S+, group_id={group_id} aborted", from_mark=mark)
+        # Verify that state_machine::apply reached the group0 barrier and was aborted.
+        await log.wait_for(rf"apply\(\): waiting for the group0 barrier for tablet \S+, group_id={group_id}",
+                           rf"apply\(\): execution for tablet \S+, group_id={group_id} aborted", from_mark=mark)
 
         # The test framework should verify that we haven't observed any errors
         # during the stopping procedure.
@@ -1327,9 +1434,98 @@ async def test_abort_state_machine_apply_during_shutdown(manager: ScyllaClusterM
         await manager.server_start(target_server.server_id)
         cql, [target_host] = await manager.get_ready_cql([target_server])
 
-        rows = await cql.run_async(f"SELECT * FROM {table} WHERE pk = 0", host=target_host)
+        # The leader serves linearizable reads. To read the target's own data,
+        # catch up with a read barrier on the target and read at ONE.
+        await read_barrier(manager.api, target_server.ip_addr, group_id=group_id, timeout=30)
+        rows = await cql.run_async(SimpleStatement(f"SELECT * FROM {table} WHERE pk = 0",
+                                                   consistency_level=ConsistencyLevel.ONE), host=target_host)
         assert len(rows) == 1
         assert rows[0].v == 13
+
+@pytest.mark.skip_mode(mode="release", reason="error injections are not supported in release mode")
+async def test_write_resumed_during_shutdown_succeeds(manager: ScyllaClusterManager):
+    """
+    A graceful shutdown lets the requests running on its CQL server finish. A
+    strongly consistent write that resumes while the CQL server stops must
+    succeed: the node's Raft groups stop only after the CQL server. With two
+    replicas, the leader also needs the stopping node's vote to commit it.
+    """
+
+    # One shard, so that the write runs on the shard of its connection. A request
+    # moved to another shard uses the abort source of that shard's CQL server,
+    # which the shutdown requests as soon as that shard has no connections
+    # (SCYLLADB-5405).
+    cmdline = DEFAULT_CMDLINE + ["--smp", "1"]
+    leader_server = await manager.server_add(config=DEFAULT_CONFIG, cmdline=cmdline,
+                                             property_file={"dc": "dc1", "rack": "rack1"})
+    config = DEFAULT_CONFIG | {"error_injections_at_startup": ["avoid_being_raft_leader"]}
+    target_server = await manager.server_add(config=config, cmdline=cmdline,
+                                             property_file={"dc": "dc1", "rack": "rack2"})
+
+    cql, [_, target_host] = await manager.get_ready_cql([leader_server, target_server])
+    target_host_id = await manager.get_host_id(target_server.server_id)
+
+    wait_before_acquire_injection = "sc_coordinator_wait_before_acquire_server"
+
+    ks = await create_new_test_keyspace(cql, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 2} AND tablets = {'initial': 1} AND consistency = 'global'")
+    table_name = "my_table"
+    table = f"{ks}.{table_name}"
+
+    await cql.run_async(f"CREATE TABLE {table} (pk int PRIMARY KEY, v int)")
+
+    group_id = await get_table_raft_group_id(manager, ks, table_name)
+    leader_host_id = await wait_for_leader(manager, leader_server, group_id)
+    assert leader_host_id != target_host_id
+
+    # Hold the write on the target before it takes the target's Raft group.
+    await manager.api.enable_injection(target_server.ip_addr, wait_before_acquire_injection, one_shot=True)
+    log = await manager.server_open_log(target_server.server_id)
+    mark = await log.mark()
+    write = cql.run_async(SimpleStatement(f"INSERT INTO {table} (pk, v) VALUES (0, 13)",
+                                          retry_policy=FallthroughRetryPolicy()), host=target_host)
+    await manager.api.wait_for_injection_enter(target_server.ip_addr, wait_before_acquire_injection)
+
+    stop_task = asyncio.create_task(manager.server_stop_gracefully(target_server.server_id))
+    try:
+        await log.wait_for("Shutting down native transport server", from_mark=mark)
+    finally:
+        # Resume the write while the CQL server stops, or, if the wait failed,
+        # so that the shutdown does not wait for it.
+        await manager.api.message_injection(target_server.ip_addr, wait_before_acquire_injection)
+
+    await write
+    await stop_task
+
+async def test_maintenance_socket_write_after_drain(manager: ScyllaClusterManager):
+    """
+    A drain stops the transport, the strongly consistent groups and the
+    database, but the CQL server of the maintenance socket keeps running.
+    A strongly consistent write that comes through it must fail with a
+    timeout, and the node must stay up.
+
+    Reproduces SCYLLADB-2423.
+    """
+
+    server = await manager.server_add(config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE)
+    cql = manager.get_cql()
+
+    ks = await create_new_test_keyspace(cql, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1} AND consistency = 'global'")
+    table = f"{ks}.my_table"
+    await cql.run_async(f"CREATE TABLE {table} (pk int PRIMARY KEY, v int)")
+
+    await manager.api.drain(server.ip_addr)
+
+    socket_endpoint = UnixSocketEndPoint(await manager.server_get_maintenance_socket_path(server.server_id))
+    maintenance_cluster = manager.con_gen([socket_endpoint],
+                                          load_balancing_policy=WhiteListRoundRobinPolicy([socket_endpoint]))
+    with safe_shutting_down(maintenance_cluster):
+        maintenance_cql = maintenance_cluster.connect()
+        insert = SimpleStatement(f"INSERT INTO {table} (pk, v) VALUES (0, 13)",
+                                 consistency_level=ConsistencyLevel.QUORUM, retry_policy=FallthroughRetryPolicy())
+        with pytest.raises(WriteTimeout):
+            await maintenance_cql.run_async(insert)
+
+    assert await manager.server_is_alive(server.server_id), "the node died after the refused write"
 
 async def test_leader_cache_eliminates_redirect(manager: ScyllaClusterManager):
     """
@@ -1345,7 +1541,7 @@ async def test_leader_cache_eliminates_redirect(manager: ScyllaClusterManager):
     We verify this via the scylla_transport_requests_forwarded_redirected metric
     on the non-replica node.
     """
-    cmdline = [
+    cmdline = DEFAULT_CMDLINE + [
         '--logger-log-level', 'cql_server=trace',
         '--experimental-features', 'strongly-consistent-tables',
     ]
@@ -1657,6 +1853,287 @@ async def test_write_from_non_replica_after_leader_down(manager: ScyllaClusterMa
             assert len(rows) == 1
             assert rows[0].c == 2
 
+            # The first write was acked by the stopped leader, the new leader has to serve it too.
+            rows = await cql.run_async(f"SELECT * FROM {table} WHERE pk = 1", host=non_replica_host)
+            assert [(row.pk, row.c) for row in rows] == [(1, 1)]
+
+@pytest.mark.asyncio
+async def test_unavailable_errors_metrics(manager: ScyllaClusterManager):
+    """
+    Verify that requests failing with Unavailable, because no replica of the tablet
+    is alive, are counted in the coordinator's error metrics with reason "unavailable".
+
+    Setup: 2 nodes, RF=1, 1 tablet, so one node is the replica and the other one is
+    not. The replica is stopped, and the non-replica coordinates a write, a QUORUM
+    read and a CL=ONE read.
+    """
+    # The leader cache is per shard. With one shard, both writes below use the same one.
+    servers = await manager.servers_add(2, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE + ['--smp=1'], property_file=[
+        {'dc': 'dc1', 'rack': 'rack1'},
+        {'dc': 'dc1', 'rack': 'rack2'},
+    ])
+    cql, hosts = await manager.get_ready_cql(servers)
+    host_ids = await gather_safely(*[manager.get_host_id(s.server_id) for s in servers])
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
+        async with new_test_table(manager, ks, "pk int PRIMARY KEY, c int") as table:
+            [(replica_host_id, _)] = await get_tablet_replicas(manager, servers[0], ks, table.split('.')[-1], 0)
+            replica_idx = host_ids.index(str(replica_host_id))
+            non_replica_idx = 1 - replica_idx  # the other of the 2 nodes
+            replica, non_replica = servers[replica_idx], servers[non_replica_idx]
+            non_replica_host = hosts[non_replica_idx]
+
+            # The non-replica forwards this write to the replica and caches the replica
+            # as the leader. The write below then finds that cached leader down, evicts
+            # it, and fails with Unavailable.
+            await cql.run_async(f"INSERT INTO {table} (pk, c) VALUES (0, 0)", host=non_replica_host)
+
+            await manager.server_stop(replica.server_id, convict=True)
+            try:
+                await manager.server_not_sees_other_server(non_replica.ip_addr, replica.ip_addr)
+
+                # The driver retries a request refused with Unavailable one time by default.
+                # Without retries, each request is refused and counted once.
+                no_retry = FallthroughRetryPolicy()
+                with pytest.raises(Unavailable, match="All replicas of tablet 0 are down"):
+                    await cql.run_async(SimpleStatement(f"INSERT INTO {table} (pk, c) VALUES (0, 1)",
+                                                        retry_policy=no_retry), host=non_replica_host)
+                for cl in (ConsistencyLevel.QUORUM, ConsistencyLevel.ONE):
+                    with pytest.raises(Unavailable, match="All replicas of tablet 0 are down"):
+                        await cql.run_async(SimpleStatement(f"SELECT * FROM {table} WHERE pk = 0", consistency_level=cl,
+                                                            retry_policy=no_retry), host=non_replica_host)
+
+                metrics = await manager.metrics.query(non_replica.ip_addr)
+                assert metrics.get('scylla_strong_consistency_coordinator_write_errors', {'reason': 'unavailable'}) == 1
+                assert metrics.get('scylla_strong_consistency_coordinator_read_errors', {'reason': 'unavailable'}) == 2  # QUORUM, ONE
+            finally:
+                # The replica may be the only group0 voter, and dropping the table needs a
+                # group0 quorum.
+                await manager.server_start(replica.server_id)
+                await manager.get_ready_cql(servers)
+
+@pytest.mark.asyncio
+async def test_redirected_requests_latency_metrics(manager: ScyllaClusterManager):
+    """
+    Verify that the latency of a request is recorded only on the node that executes it,
+    not on the node that redirects it there, which counts it as a bounce instead.
+
+    Setup: 2 nodes, RF=1, 1 tablet. Every write and read sent to the non-replica is
+    redirected to the replica.
+    """
+    servers = await manager.servers_add(2, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE, property_file=[
+        {'dc': 'dc1', 'rack': 'rack1'},
+        {'dc': 'dc1', 'rack': 'rack2'},
+    ])
+    cql, hosts = await manager.get_ready_cql(servers)
+    host_ids = await gather_safely(*[manager.get_host_id(s.server_id) for s in servers])
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
+        async with new_test_table(manager, ks, "pk int PRIMARY KEY, c int") as table:
+            [(replica_host_id, _)] = await get_tablet_replicas(manager, servers[0], ks, table.split('.')[-1], 0)
+            replica_idx = host_ids.index(str(replica_host_id))
+            non_replica_idx = 1 - replica_idx  # the other of the 2 nodes
+            replica, non_replica = servers[replica_idx], servers[non_replica_idx]
+            non_replica_host = hosts[non_replica_idx]
+
+            await cql.run_async(f"INSERT INTO {table} (pk, c) VALUES (1, 1)", host=non_replica_host)
+            await cql.run_async(f"INSERT INTO {table} (pk, c) VALUES (2, 2)", host=non_replica_host)
+            await cql.run_async(f"SELECT * FROM {table} WHERE pk = 1", host=non_replica_host)
+
+            on_non_replica = await manager.metrics.query(non_replica.ip_addr)
+            assert on_non_replica.get('scylla_strong_consistency_coordinator_write_node_bounces') == 2
+            assert on_non_replica.get('scylla_strong_consistency_coordinator_read_node_bounces') == 1
+            # Not exported: nothing was timed on this node.
+            assert on_non_replica.get('scylla_strong_consistency_coordinator_write_latency_count') is None
+            assert on_non_replica.get('scylla_strong_consistency_coordinator_read_latency_count') is None
+
+            on_replica = await manager.metrics.query(replica.ip_addr)
+            assert on_replica.get('scylla_strong_consistency_coordinator_write_latency_count') == 2
+            assert on_replica.get('scylla_strong_consistency_coordinator_read_latency_count') == 1
+
+@pytest.mark.asyncio
+@pytest.mark.skip_mode(mode="release", reason="error injections are not supported in release mode")
+async def test_stale_leader_retries_metrics(manager: ScyllaClusterManager, scale_timeout):
+    """
+    Verify that a write and a read whose local raft server names a leader that can't
+    lead at the tablet's stage are counted as retries with reason "stale_leader". The
+    error injection names such a leader on every attempt, so each request waits for a
+    new leader until its timeout.
+    """
+    [server] = await manager.servers_add(1, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE)
+    cql, _ = await manager.get_ready_cql([server])
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
+        async with new_test_table(manager, ks, "pk int PRIMARY KEY, v int") as table:
+            write = f"INSERT INTO {table} (pk, v) VALUES (0, 0)"
+            read = f"SELECT * FROM {table} WHERE pk = 0"
+
+            await manager.api.enable_injection(server.ip_addr, "sc_report_stale_leader", one_shot=False)
+            try:
+                await expect_retry_before_timeout(manager, server, write, WriteTimeout,
+                    'scylla_strong_consistency_coordinator_write_retries', 'stale_leader', scale_timeout)
+                await expect_retry_before_timeout(manager, server, read, ReadTimeout,
+                    'scylla_strong_consistency_coordinator_read_retries', 'stale_leader', scale_timeout)
+            finally:
+                await manager.api.disable_injection(server.ip_addr, "sc_report_stale_leader")
+
+@pytest.mark.asyncio
+@pytest.mark.skip_mode(mode="release", reason="error injections are not supported in release mode")
+async def test_dropped_table_errors_metrics(manager: ScyllaClusterManager):
+    """
+    Verify that a write and a read failing because their table was dropped while they
+    ran are counted in the coordinator's error metrics with reason "table_dropped".
+    Case 1 drops the table before the requests get their raft server, case 2 while
+    they hold it.
+    """
+    [server] = await manager.servers_add(1, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE)
+    cql, _ = await manager.get_ready_cql([server])
+    log = await manager.server_open_log(server.server_id)
+
+    def start_write_and_read(table: str) -> tuple[asyncio.Future, asyncio.Future]:
+        write = f"INSERT INTO {table} (pk, v) VALUES (1, 1)"
+        read = f"SELECT * FROM {table} WHERE pk = 0"
+        return asyncio.ensure_future(cql.run_async(write)), asyncio.ensure_future(cql.run_async(read))
+
+    async def drop_table_and_release(table: str, injections: list[str]) -> None:
+        mark = await log.mark()
+        await cql.run_async(f"DROP TABLE {table}")
+        await log.wait_for("schedule_raft_group_deletion.*server aborted", from_mark=mark, timeout=30)
+        for injection in injections:
+            await manager.api.message_injection(server.ip_addr, injection)
+            await manager.api.disable_injection(server.ip_addr, injection)
+
+    async def write_errors() -> float:
+        metrics = await manager.metrics.query(server.ip_addr)
+        return metrics.get('scylla_strong_consistency_coordinator_write_errors', {'reason': 'table_dropped'}) or 0
+
+    async def read_errors() -> float:
+        metrics = await manager.metrics.query(server.ip_addr)
+        return metrics.get('scylla_strong_consistency_coordinator_read_errors', {'reason': 'table_dropped'}) or 0
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
+        # Case 1: the table is gone before the requests get their raft server.
+        await cql.run_async(f"CREATE TABLE {ks}.tbl1 (pk int PRIMARY KEY, v int)")
+        await cql.run_async(f"INSERT INTO {ks}.tbl1 (pk, v) VALUES (0, 0)")
+        write_errors_before = await write_errors()
+        read_errors_before = await read_errors()
+
+        # Pause both requests at the same injection, before they get their raft server.
+        injection = "sc_coordinator_wait_before_acquire_server"
+        await manager.api.enable_injection(server.ip_addr, injection, one_shot=False)
+        write, read = start_write_and_read(f"{ks}.tbl1")
+        await manager.api.wait_for_injection_enter(server.ip_addr, injection, threshold=2)
+
+        # Drop the table and wait until its raft server is stopped, then release the requests.
+        await drop_table_and_release(f"{ks}.tbl1", [injection])
+
+        # Both fail, and each is counted once as table_dropped.
+        with pytest.raises(InvalidRequest, match="unconfigured table tbl1"):
+            await write
+        with pytest.raises(InvalidRequest, match="unconfigured table tbl1"):
+            await read
+        assert await write_errors() - write_errors_before == 1
+        assert await read_errors() - read_errors_before == 1
+
+        # Case 2: the requests hold their raft server, and the drop stops it under them.
+        await cql.run_async(f"CREATE TABLE {ks}.tbl2 (pk int PRIMARY KEY, v int)")
+        await cql.run_async(f"INSERT INTO {ks}.tbl2 (pk, v) VALUES (0, 0)")
+        write_errors_before = await write_errors()
+        read_errors_before = await read_errors()
+
+        # Pause the write and the read, each at its own injection after it got its raft server.
+        write_injection = "sc_coordinator_wait_before_begin_mutate"
+        read_injection = "sc_coordinator_wait_before_query_read_barrier"
+        await manager.api.enable_injection(server.ip_addr, write_injection, one_shot=False)
+        await manager.api.enable_injection(server.ip_addr, read_injection, one_shot=False)
+        write, read = start_write_and_read(f"{ks}.tbl2")
+        await manager.api.wait_for_injection_enter(server.ip_addr, write_injection)
+        await manager.api.wait_for_injection_enter(server.ip_addr, read_injection)
+
+        # Drop the table and wait until its raft server is stopped, then release the requests.
+        await drop_table_and_release(f"{ks}.tbl2", [write_injection, read_injection])
+
+        # Both fail, and each is counted once as table_dropped.
+        with pytest.raises(InvalidRequest, match="unconfigured table tbl2"):
+            await write
+        with pytest.raises(InvalidRequest, match="unconfigured table tbl2"):
+            await read
+        assert await write_errors() - write_errors_before == 1
+        assert await read_errors() - read_errors_before == 1
+
+@pytest.mark.asyncio
+@pytest.mark.skip_mode(mode="release", reason="error injections are not supported in release mode")
+async def test_prepared_write_across_table_recreation(manager: ScyllaClusterManager):
+    """
+    Regression test for SCYLLADB-4655: a prepared write in flight while its table is
+    dropped and created again fails with INVALID rather than SERVER_ERROR, so the
+    driver returns it without retrying. The failed write leaves no row in the new
+    table, and the next execution of the same prepared statement writes to it.
+    """
+    [server] = await manager.servers_add(1, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE)
+    cql, _ = await manager.get_ready_cql([server])
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
+        create_table = f"CREATE TABLE {ks}.tbl (pk int PRIMARY KEY, v int)"
+        await cql.run_async(create_table)
+        insert = cql.prepare(f"INSERT INTO {ks}.tbl (pk, v) VALUES (?, ?)")
+
+        logger.info("Pausing a prepared write before it gets its raft server")
+        injection = "sc_coordinator_wait_before_acquire_server"
+        await manager.api.enable_injection(server.ip_addr, injection, one_shot=False)
+        write = asyncio.ensure_future(cql.run_async(insert, [1, 1]))
+        await manager.api.wait_for_injection_enter(server.ip_addr, injection)
+
+        logger.info("Recreating the table and releasing the write")
+        await cql.run_async(f"DROP TABLE {ks}.tbl")
+        await cql.run_async(create_table)
+        await manager.api.message_injection(server.ip_addr, injection)
+        await manager.api.disable_injection(server.ip_addr, injection)
+        with pytest.raises(InvalidRequest, match="unconfigured table tbl"):
+            await write
+
+        logger.info("Executing the same prepared write again")
+        await cql.run_async(insert, [2, 2])
+        assert not await cql.run_async(f"SELECT v FROM {ks}.tbl WHERE pk = 1")
+        rows = await cql.run_async(f"SELECT v FROM {ks}.tbl WHERE pk = 2")
+        assert [row.v for row in rows] == [2]
+
+@pytest.mark.asyncio
+@pytest.mark.skip_mode(mode="release", reason="error injections are not supported in release mode")
+async def test_foreground_requests_metrics(manager: ScyllaClusterManager):
+    """
+    Verify that a write and a read are counted in foreground_writes and foreground_reads
+    while the coordinator executes them, and no longer once they are done.
+    """
+    [server] = await manager.servers_add(1, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE)
+    cql, _ = await manager.get_ready_cql([server])
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
+        async with new_test_table(manager, ks, "pk int PRIMARY KEY, v int") as table:
+            await cql.run_async(f"INSERT INTO {table} (pk, v) VALUES (0, 0)")
+
+            write_injection = "sc_coordinator_wait_before_begin_mutate"
+            read_injection = "sc_coordinator_wait_before_query_read_barrier"
+            await manager.api.enable_injection(server.ip_addr, write_injection, one_shot=True)
+            await manager.api.enable_injection(server.ip_addr, read_injection, one_shot=True)
+            write = cql.run_async(f"INSERT INTO {table} (pk, v) VALUES (10, 10)")
+            read = cql.run_async(f"SELECT * FROM {table} WHERE pk = 0")
+            await manager.api.wait_for_injection_enter(server.ip_addr, write_injection)
+            await manager.api.wait_for_injection_enter(server.ip_addr, read_injection)
+
+            metrics = await manager.metrics.query(server.ip_addr)
+            assert metrics.get('scylla_strong_consistency_coordinator_foreground_writes') == 1
+            assert metrics.get('scylla_strong_consistency_coordinator_foreground_reads') == 1
+
+            await manager.api.message_injection(server.ip_addr, write_injection)
+            await manager.api.message_injection(server.ip_addr, read_injection)
+            await write
+            await read
+
+            metrics = await manager.metrics.query(server.ip_addr)
+            assert metrics.get('scylla_strong_consistency_coordinator_foreground_writes') == 0
+            assert metrics.get('scylla_strong_consistency_coordinator_foreground_reads') == 0
+
 @pytest.mark.asyncio
 @pytest.mark.skip_mode(mode="release", reason="error injections are not supported in release mode")
 async def test_stepdown_on_graceful_shutdown(manager: ScyllaClusterManager):
@@ -1737,6 +2214,8 @@ async def test_tablet_migration(manager: ScyllaClusterManager):
     cmdline = [
         '--logger-log-level', 'sc_groups_manager=debug',
         '--logger-log-level', 'sc_coordinator=debug',
+        '--logger-log-level', 'sc_state_machine=debug',
+        '--logger-log-level', 'raft_groups_storage=debug',
         '--logger-log-level', 'raft_topology=debug',
         '--logger-log-level', 'raft=debug'
     ]
@@ -1839,6 +2318,8 @@ async def test_tablet_migration_rf1(manager: ScyllaClusterManager):
     cmdline = [
         '--logger-log-level', 'sc_groups_manager=debug',
         '--logger-log-level', 'sc_coordinator=debug',
+        '--logger-log-level', 'sc_state_machine=debug',
+        '--logger-log-level', 'raft_groups_storage=debug',
         '--logger-log-level', 'raft_topology=debug',
         '--logger-log-level', 'raft=debug'
     ]
@@ -1950,6 +2431,8 @@ async def test_tablet_migration_rollback(manager: ScyllaClusterManager):
     cmdline = [
         '--logger-log-level', 'sc_groups_manager=debug',
         '--logger-log-level', 'sc_coordinator=debug',
+        '--logger-log-level', 'sc_state_machine=debug',
+        '--logger-log-level', 'raft_groups_storage=debug',
         '--logger-log-level', 'raft_topology=debug',
         '--logger-log-level', 'raft=debug',
         '--logger-log-level', 'debug_error_injection=debug'
@@ -2073,6 +2556,8 @@ async def test_rf_change(manager: ScyllaClusterManager):
     cmdline = [
         '--logger-log-level', 'sc_groups_manager=debug',
         '--logger-log-level', 'sc_coordinator=debug',
+        '--logger-log-level', 'sc_state_machine=debug',
+        '--logger-log-level', 'raft_groups_storage=debug',
     ]
     servers = await manager.servers_add(3, config=config, cmdline=cmdline, property_file=[
         {'dc': 'dc1', 'rack': 'rack1'},
@@ -2702,6 +3187,100 @@ async def test_tablet_migration_during_insert(manager: ScyllaClusterManager):
             assert len(rows) == 1 and rows[0].v == 1
 
 
+@pytest.mark.skip_mode(mode="release", reason="error injections are not supported in release mode")
+async def test_pending_replica_skips_start_migration(manager: ScyllaClusterManager):
+    """A pending replica that applies start_migration together with the next stages, in one
+    group0 apply, has the tablet's storage before its raft server applies anything
+    (SCYLLADB-5638).
+
+    No barrier makes every node see start_migration of a strongly consistent tablet, so a
+    pending replica that lags in group0 may never see it. The test holds the pending
+    replica's group0 applier on an unrelated command until the migration has moved past
+    start_migration, so the stage changes queued behind it are applied together.
+    """
+    cmdline = DEFAULT_CMDLINE + [
+        '--logger-log-level', 'raft_topology=debug',
+        '--logger-log-level', 'group0_raft_sm=trace',
+        '--logger-log-level', 'debug_error_injection=debug',
+    ]
+    servers = await manager.servers_add(3, config=DEFAULT_CONFIG, cmdline=cmdline)
+    cql, hosts = await manager.get_ready_cql(servers)
+    host_ids = await gather_safely(*[manager.get_host_id(s.server_id) for s in servers])
+
+    await manager.disable_tablet_balancing()
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} "
+                                          "AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
+        async with new_test_table(manager, ks, "pk int PRIMARY KEY, v int") as table:
+            table_name = table.split('.')[-1]
+
+            tablets = await get_all_tablet_replicas(manager, servers[0], ks, table_name)
+            assert len(tablets) == 1
+            tablet_token = tablets[0].last_token
+            [(src_host_id, src_shard)] = tablets[0].replicas
+
+            # The pending replica must not be the topology coordinator: the coordinator's group0
+            # operations would wait for the held applier.
+            coordinator_host_id = await get_topology_coordinator(manager)
+            dst_idx = next(i for i, h in enumerate(host_ids) if h not in (src_host_id, coordinator_host_id))
+            dst_server, dst_host_id = servers[dst_idx], host_ids[dst_idx]
+            other_idx = next(i for i in range(len(servers)) if i != dst_idx)
+            other_server, other_host = servers[other_idx], hosts[other_idx]
+
+            # Entries in the group's log, which the pending replica applies once it joins.
+            for pk in range(10):
+                await cql.run_async(f"INSERT INTO {table} (pk, v) VALUES ({pk}, {pk})")
+
+            # Hold the pending replica's applier on a group0 command that involves neither the
+            # schema nor the topology. The command completes only once every node has applied it,
+            # so it is awaited after the release.
+            dst_log = await manager.server_open_log(dst_server.server_id)
+            mark = await dst_log.mark()
+            await manager.api.enable_injection(dst_server.ip_addr, "group0_state_machine::block_apply", one_shot=True)
+            held_command = cql.run_async(f"CREATE SERVICE LEVEL {unique_name('sl_')}", host=other_host)
+            await dst_log.wait_for("group0_state_machine::block_apply: waiting for message", from_mark=mark, timeout=60)
+
+            logger.info(f"Migrating the tablet from {src_host_id}:{src_shard} to {dst_host_id}:0")
+            move_task = asyncio.create_task(
+                manager.api.move_tablet(other_server.ip_addr, ks, table_name,
+                                        src_host_id, src_shard, dst_host_id, 0, tablet_token))
+
+            # The snapshot transfer runs a group0 read barrier on the pending replica, so the
+            # migration stops at sc_snapshot_transfer until the applier is released.
+            async def at_snapshot_transfer():
+                tablet_info = await get_tablet_info(manager, other_server, ks, table_name, tablet_token)
+                return (tablet_info and tablet_info.stage == "streaming") or None
+            await wait_for(at_snapshot_transfer, time.time() + 60)
+
+            mark = await dst_log.mark()
+            await manager.api.message_injection(dst_server.ip_addr, "group0_state_machine::block_apply")
+            await held_command
+
+            # A pending replica without storage aborts on its first raft apply, and the migration
+            # then waits for it, so watch its log alongside.
+            storage_missing = asyncio.create_task(
+                    dst_log.wait_for("Storage wasn't found for tablet", from_mark=mark, timeout=120))
+            await asyncio.wait([move_task, storage_missing], return_when=asyncio.FIRST_COMPLETED)
+            if storage_missing.done() and not storage_missing.exception():
+                move_task.cancel()
+                pytest.fail("The pending replica applied raft entries without the tablet's storage")
+            storage_missing.cancel()
+            await move_task
+
+            # Without a batch the test would pass without exercising the bug. The held apply logged
+            # its command count before the mark, so the first apply after it is the one that took
+            # the stage changes queued behind the held command.
+            applies = await dst_log.grep(r"apply\(\) is called with (\d+) commands", from_mark=mark, max_count=1)
+            assert applies and int(applies[0][1].group(1)) >= 2, \
+                f"The pending replica didn't apply the stage changes in one batch: {applies}"
+
+            tablets = await get_all_tablet_replicas(manager, servers[0], ks, table_name)
+            assert [host for host, _ in tablets[0].replicas] == [dst_host_id]
+            for pk in range(10):
+                rows = await cql.run_async(f"SELECT * FROM {table} WHERE pk = {pk}")
+                assert len(rows) == 1 and rows[0].v == pk
+
+
 async def test_raft_group_torn_down_before_tablet_cleanup(manager: ScyllaClusterManager):
     """A migrated-away tablet's raft group must be torn down before its storage is
     cleaned up.
@@ -2950,21 +3529,20 @@ async def test_no_raft_replay_into_a_tablet_that_moved_away(manager: ScyllaClust
             # Replay must have refused the group, on either of the two counts: the
             # tablet has no replica here anymore, or the cleanup erased its raft state.
             discarded = await log.grep(
-                rf"raft_commitlog_replay - group {group_id} has no (tablet replica|persisted raft state) on this shard, discarding",
+                rf"raft_commitlog_replay - group {group_id} (is no longer hosted by this shard"
+                rf"|has no persisted raft state on this shard), discarding",
                 from_mark=mark)
+            # resolve_group() logs the recovered floor for a group it accepts, so its
+            # absence is what says the entries were not replayed.
             entries_replayed = await log.grep(
-                rf"raft_commitlog_replay - group {group_id}: \d+ entries", from_mark=mark)
+                rf"raft_commitlog_replay - group {group_id}: recovered floor", from_mark=mark)
             assert not entries_replayed, \
                 f"Replay processed entries of group {group_id} on a node that left it: {entries_replayed}"
             assert discarded, f"Expected replay to discard the entries of group {group_id}"
             logger.info(f"Replay discard messages for group {group_id}: {discarded}")
 
-            # Deliberately no assertion that the cleanup's erase survived the restart.
-            # system.raft_groups is written through the ordinary commitlog with periodic
-            # sync, so a kill within the sync window loses the delete, and the tablet no
-            # longer migrates to a stage that would retry the cleanup. That is what the
-            # ownership test above is for: it refuses the group whether or not the state
-            # is still there.
+            # No assertion on the cleanup's erase: the ownership test above refuses the
+            # group whether or not the state is still there.
             cql, hosts = await manager.get_ready_cql(servers)
             for i in range(10):
                 rows = await cql.run_async(f"SELECT * FROM {table} WHERE pk = {i}")
@@ -3083,6 +3661,8 @@ async def test_bootstrap_with_existing_sc_table(manager: ScyllaClusterManager):
 
 
 SC_RAFT_METRICS_PREFIX = 'scylla_strong_consistency_raft_'
+SC_REQUEST_METRICS_PREFIX = 'scylla_strong_consistency_table_'
+SC_APPLY_METRICS_PREFIX = 'scylla_strong_consistency_state_machine_'
 
 def sc_raft_metric_lines(metrics: ScyllaMetrics) -> list[ScyllaMetricsLine]:
     return [line for l in metrics.lines_by_prefix(SC_RAFT_METRICS_PREFIX)
@@ -3096,6 +3676,14 @@ async def wait_for_sc_raft_series_gone(manager: ScyllaClusterManager, server: Se
         metrics = await manager.metrics.query(server.ip_addr)
         return True if not sc_raft_metric_lines(metrics) else None
     await wait_for(series_gone, time.time() + 60)
+
+async def wait_for_sc_applies(manager: ScyllaClusterManager, servers: list[ServerInfo], labels: dict, writes: int):
+    async def all_applied():
+        applied = [(await manager.metrics.query(s.ip_addr)).get(f'{SC_APPLY_METRICS_PREFIX}apply_latency_count', labels)
+                   for s in servers]
+        logger.info(f"Writes applied per node: {applied}")
+        return True if applied == [writes] * len(servers) else None
+    await wait_for(all_applied, time.time() + 60)
 
 async def test_sc_raft_metrics_aggregated_per_table(manager: ScyllaClusterManager):
     servers = await manager.servers_add(3, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE, auto_rack_dc='my_dc')
@@ -3187,7 +3775,7 @@ async def test_sc_raft_metrics_per_shard(manager: ScyllaClusterManager):
     await manager.disable_tablet_balancing()
 
     async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3} AND tablets = {'initial': 4} AND consistency = 'global'") as ks:
-        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int)")
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int, v blob)")
         table_id = await manager.get_table_id(ks, 'test')
         rows = await cql.run_async(f"SELECT raft_group_id FROM system.tablets WHERE table_id = {table_id}")
         group_ids = [str(row.raft_group_id) for row in rows]
@@ -3218,6 +3806,29 @@ async def test_sc_raft_metrics_per_shard(manager: ScyllaClusterManager):
             reporting_shards = {line.labels['shard'] for line in lines if line.name == f'{SC_RAFT_METRICS_PREFIX}leaders'}
             assert reporting_shards == replica_shards
 
+        logger.info("Every replica applies every write, the followers possibly after the write returned")
+        await wait_for_sc_applies(manager, servers, labels, 10)
+
+        logger.info("A write over the raft command size limit fails and counts as an error of the table")
+        insert = cql.prepare(f"INSERT INTO {ks}.test (pk, v) VALUES (?, ?)")
+        with pytest.raises(InvalidRequest, match="exceeds the limit"):
+            await cql.run_async(insert, [10, b'x' * 200 * 1024])
+
+        logger.info("The request and apply histograms are summed over the shards, while the request errors and the raft series are reported per shard")
+        metrics = [await manager.metrics.query(s.ip_addr) for s in servers]
+        for prefix in (SC_REQUEST_METRICS_PREFIX, SC_APPLY_METRICS_PREFIX):
+            lines = [line for m in metrics for l in m.lines_by_prefix(prefix)
+                     if (line := ScyllaMetricsLine.from_string(l)) is not None and '_latency_' in line.name]
+            assert lines
+            for line in lines:
+                assert 'shard' not in line.labels
+        errors = [line for m in metrics for l in m.lines_by_prefix(f'{SC_REQUEST_METRICS_PREFIX}write_errors')
+                  if (line := ScyllaMetricsLine.from_string(l)) is not None]
+        assert len(errors) == 1
+        assert errors[0].labels['reason'] == 'other'
+        assert errors[0].value == 1
+        assert 'shard' in errors[0].labels
+
 async def test_sc_raft_metrics_disabled(manager: ScyllaClusterManager):
     config = DEFAULT_CONFIG | {'enable_node_aggregated_table_metrics': False}
     servers = await manager.servers_add(3, config=config, cmdline=DEFAULT_CMDLINE, auto_rack_dc='my_dc')
@@ -3230,10 +3841,12 @@ async def test_sc_raft_metrics_disabled(manager: ScyllaClusterManager):
         for i in range(10):
             await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({i}, {i})")
 
-        logger.info("Turning the node-aggregated table metrics off leaves out the raft metrics of the table, group 0 keeps its own")
+        logger.info("Turning the node-aggregated table metrics off leaves out the raft, request and apply metrics of the table, group 0 keeps its own")
         for server in servers:
             metrics = await manager.metrics.query(server.ip_addr)
             assert not sc_raft_metric_lines(metrics)
+            assert not metrics.lines_by_prefix(SC_REQUEST_METRICS_PREFIX)
+            assert not metrics.lines_by_prefix(SC_APPLY_METRICS_PREFIX)
             assert metrics.lines_by_prefix('scylla_raft_add_entries')
 
 async def test_sc_raft_metrics_survive_tablet_migration(manager: ScyllaClusterManager):
@@ -3256,7 +3869,12 @@ async def test_sc_raft_metrics_survive_tablet_migration(manager: ScyllaClusterMa
         writes = 10
         for i in range(writes):
             await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({i}, {i})")
-        before = await manager.metrics.query(src.ip_addr)
+        # A write waits for its entry to be committed, not applied.
+        async def writes_applied():
+            metrics = await manager.metrics.query(src.ip_addr)
+            applied_entries = metrics.get(f'{SC_RAFT_METRICS_PREFIX}applied_entries', applied) or 0
+            return metrics if applied_entries >= writes else None
+        before = await wait_for(writes_applied, time.time() + 60)
         commands_before = before.get(f'{SC_RAFT_METRICS_PREFIX}add_entries', commands) or 0
         applied_before = before.get(f'{SC_RAFT_METRICS_PREFIX}applied_entries', applied) or 0
         assert commands_before >= writes
@@ -3282,3 +3900,452 @@ async def test_sc_raft_metrics_survive_tablet_migration(manager: ScyllaClusterMa
         logger.info("Dropping the table removes the series of that node too")
         await cql.run_async(f"DROP TABLE {ks}.test")
         await wait_for_sc_raft_series_gone(manager, src)
+
+async def test_sc_request_metrics_per_table(manager: ScyllaClusterManager):
+    servers = await manager.servers_add(3, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE, auto_rack_dc='my_dc')
+    cql, hosts = await manager.get_ready_cql(servers)
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3} AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int)")
+        group_id = await get_table_raft_group_id(manager, ks, 'test')
+        await wait_for_leader(manager, servers[0], group_id)
+        labels = {'ks': ks, 'cf': 'test'}
+
+        logger.info("Sending the requests through every node, so that the followers redirect most of them to the leader")
+        writes = 3 * len(hosts)
+        for i in range(writes):
+            await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({i}, {i})", host=hosts[i % len(hosts)])
+        linearizable = SimpleStatement(f"SELECT * FROM {ks}.test WHERE pk = 0", consistency_level=ConsistencyLevel.QUORUM)
+        for host in hosts:
+            await cql.run_async(linearizable, host=host)
+        non_linearizable = SimpleStatement(f"SELECT * FROM {ks}.test WHERE pk = 0", consistency_level=ConsistencyLevel.ONE)
+        await cql.run_async(non_linearizable, host=hosts[0])
+
+        metrics = [await manager.metrics.query(s.ip_addr) for s in servers]
+        def total(name: str, extra_labels: dict = {}):
+            return sum(m.get(f'{SC_REQUEST_METRICS_PREFIX}{name}', labels | extra_labels) or 0 for m in metrics)
+
+        logger.info("A request counts for the table once, on the node it ended on")
+        assert total('write_latency_count') == writes
+        assert total('read_latency_count', {'read_type': 'linearizable'}) == len(hosts)
+        assert metrics[0].get(f'{SC_REQUEST_METRICS_PREFIX}read_latency_count', labels | {'read_type': 'non_linearizable'}) == 1
+        assert total('write_errors') == 0
+        assert total('read_errors') == 0
+
+        logger.info("The series are labelled with the table and summed over the shards")
+        lines = [line for m in metrics for l in m.lines_by_prefix(SC_REQUEST_METRICS_PREFIX)
+                 if (line := ScyllaMetricsLine.from_string(l)) is not None]
+        assert lines
+        for line in lines:
+            assert line.labels['ks'] == ks
+            assert line.labels['cf'] == 'test'
+            assert 'shard' not in line.labels
+
+        logger.info("Dropping the table removes its series")
+        await cql.run_async(f"DROP TABLE {ks}.test")
+        async def series_gone():
+            for server in servers:
+                if (await manager.metrics.query(server.ip_addr)).lines_by_prefix(SC_REQUEST_METRICS_PREFIX):
+                    return None
+            return True
+        await wait_for(series_gone, time.time() + 60)
+
+async def test_sc_apply_metrics_per_table(manager: ScyllaClusterManager):
+    servers = await manager.servers_add(3, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE, auto_rack_dc='my_dc')
+    cql = manager.get_cql()
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3} AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int)")
+        group_id = await get_table_raft_group_id(manager, ks, 'test')
+        await wait_for_leader(manager, servers[0], group_id)
+        labels = {'ks': ks, 'cf': 'test'}
+
+        writes = 10
+        for i in range(writes):
+            await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({i}, {i})")
+
+        logger.info("Every replica applies every write once, the followers possibly after the write returned")
+        await wait_for_sc_applies(manager, servers, labels, writes)
+
+        logger.info("Every node knew the schema of the writes, so none of them waited for group 0")
+        for server in servers:
+            metrics = await manager.metrics.query(server.ip_addr)
+            assert metrics.get(f'{SC_APPLY_METRICS_PREFIX}schema_barrier_waits', labels) is None
+
+QUERY = {'insert': "INSERT INTO {table} (pk, c) VALUES ({key}, {i})",
+         'select': "SELECT c FROM {table} WHERE pk = {key}"}
+
+async def routing_counters(manager: ScyllaClusterManager, coordinator: ServerInfo, others: list[ServerInfo], kind: str) -> dict[str, float]:
+    NODE_BOUNCES = {'insert': 'scylla_strong_consistency_coordinator_write_node_bounces',
+                    'select': 'scylla_strong_consistency_coordinator_read_node_bounces'}
+    SHARD_BOUNCES = {'insert': 'scylla_strong_consistency_coordinator_write_shard_bounces',
+                    'select': 'scylla_strong_consistency_coordinator_read_shard_bounces'}
+
+    counters = {'redirected': (await manager.metrics.query(coordinator.ip_addr)).get('scylla_transport_requests_forwarded_redirected') or 0}
+    for s in others:
+        metrics = await manager.metrics.query(s.ip_addr)
+        counters[f'node_bounces@{s.ip_addr}'] = metrics.get(NODE_BOUNCES[kind]) or 0
+        counters[f'shard_bounces@{s.ip_addr}'] = metrics.get(SHARD_BOUNCES[kind]) or 0
+    return counters
+
+@pytest.mark.parametrize("kind", ['insert', 'select'])
+async def test_non_pure_pk_function_is_evaluated_once_per_request(manager: ScyllaClusterManager, kind: str):
+    """A request whose key comes from `uuid()` must be routed like a request with a plain key:
+    `uuid()` runs once, on the node that got the request from the client, and every later hop
+    uses that value.
+
+    2 nodes, RF=2, 8 tablets. Every request goes to the same node, which is a replica of
+    every tablet and so learns the leader from raft. A control run with plain keys shows what
+    a request costs: it goes straight to the leader, nobody redirects it and nobody bounces
+    it. The same requests with `uuid()` as the key must leave the counters just as they are.
+    """
+    servers = await manager.servers_add(2, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE, auto_rack_dc='dc1')
+    # A tablet that moves during the run is redirected for a reason that has nothing to do
+    # with uuid().
+    await manager.disable_tablet_balancing()
+    cql, hosts = await manager.get_ready_cql(servers)
+    coordinator, others = servers[0], servers[1:]
+    via = hosts[0]
+
+    ks_opts = "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 2} AND tablets = {'initial': 8} AND consistency = 'global'"
+    async with new_test_keyspace(manager, ks_opts) as ks:
+        async with new_test_table(manager, ks, "pk uuid PRIMARY KEY, c int") as table:
+            def delta(before: dict[str, float], after: dict[str, float]) -> dict[str, float]:
+                return {k: after[k] - before[k] for k in before if after[k] != before[k]}
+
+            async def rerouted(n: int, key: str | None = None) -> dict[int, dict[str, float]]:
+                """Run n requests, each with `key` or a fresh literal; the counter deltas of the re-routed ones."""
+                found = {}
+                for i in range(n):
+                    before = await routing_counters(manager, coordinator, others, kind)
+                    query = QUERY[kind].format(table=table, key=key or uuid.uuid4(), i=i)
+                    rows = await cql.run_async(SimpleStatement(query, consistency_level=ConsistencyLevel.QUORUM), host=via)
+                    assert not rows, f"a read of a fresh key returned rows: {rows}"
+                    if d := delta(before, await routing_counters(manager, coordinator, others, kind)):
+                        found[i] = d
+                return found
+
+            # Control: literal keys. This is what "one key per request" costs.
+            CONTROL_STATEMENTS_CNT = 20
+            if control := await rerouted(CONTROL_STATEMENTS_CNT):
+                pytest.fail(f"premise: with literal keys the routing is not settled yet: {control}")
+
+            # The same requests, key computed by the server.
+            STATEMENTS_CNT = 30
+            offenders = await rerouted(STATEMENTS_CNT, 'uuid()')
+
+            logger.info(f"{kind} with uuid(): {len(offenders)} of {STATEMENTS_CNT} requests were re-routed after the coordinator: {offenders}")
+            assert not offenders, (
+                f"{len(offenders)} of {STATEMENTS_CNT} {kind}s with uuid() as the key were re-routed after the node the client "
+                f"talked to had routed them, while {CONTROL_STATEMENTS_CNT} {kind}s with literal keys were not: {offenders}")
+
+@pytest.mark.parametrize("kind", ['insert', 'select'])
+async def test_non_pure_pk_function_shard_bounce_is_at_most_one(manager: ScyllaClusterManager, kind: str):
+    """On one node, a request whose key comes from `uuid()` is sent to another shard at most
+    once. The token picks the shard, and the computed value travels with the request, so the
+    shard that receives it has nothing left to route.
+
+    One node, RF=1, 8 tablets spread over its shards. A text statement lands on a random
+    shard, so about half of the requests need one bounce. A second bounce for the same
+    request means the receiving shard ran `uuid()` again and got a different token.
+    """
+    server = await manager.server_add(config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE)
+    # A tablet that moves between shards during the run is bounced twice for a reason that has
+    # nothing to do with uuid().
+    await manager.disable_tablet_balancing()
+    cql, _ = await manager.get_ready_cql([server])
+
+    ks_opts = "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 8} AND consistency = 'global'"
+    async with new_test_keyspace(manager, ks_opts) as ks:
+        async with new_test_table(manager, ks, "pk uuid PRIMARY KEY, c int") as table:
+            table_id = await manager.get_table_id(*table.split('.'))
+            shards = {r.replicas[0][1] for r in await cql.run_async(f"SELECT replicas FROM system.tablets WHERE table_id = {table_id}")}
+            if len(shards) < 2:
+                pytest.fail(f"premise: all tablets on one shard ({shards}), nothing to bounce between")
+
+            async def bounces() -> float:
+                SHARD_BOUNCES = {'insert': 'scylla_strong_consistency_coordinator_write_shard_bounces',
+                                'select': 'scylla_strong_consistency_coordinator_read_shard_bounces'}
+                return (await manager.metrics.query(server.ip_addr)).get(SHARD_BOUNCES[kind]) or 0
+
+            STATEMENTS_CNT = 30
+            offenders = {}
+            for i in range(STATEMENTS_CNT):
+                before = await bounces()
+                query = QUERY[kind].format(table=table, key='uuid()', i=i)
+                await cql.run_async(SimpleStatement(query, consistency_level=ConsistencyLevel.QUORUM))
+                if (d := await bounces() - before) > 1:
+                    offenders[i] = d
+
+            assert not offenders, (
+                f"{len(offenders)} of {STATEMENTS_CNT} {kind}s with uuid() as the key were bounced between shards more "
+                f"than once (bounces per request: {offenders}): the receiving shard evaluated uuid() again")
+
+async def select_rows(cql, stmt: str, **kwargs):
+    """A read forwarded to the group's leader fails with a read failure while a node the
+    forwarding node still takes for alive is down or just restarted, so retry it."""
+    return await wait_for(lambda: cql.run_async(stmt, **kwargs), time.time() + 60)
+
+async def count_rows_by_key(cql, ks: str, table: str, keys) -> int:
+    """Strongly consistent reads target one partition, so count key by key."""
+    rows = await asyncio.gather(*[select_rows(cql, f"SELECT pk FROM {ks}.{table} WHERE pk = {k}") for k in keys])
+    return sum(len(r) for r in rows)
+
+
+async def get_topology_coordinator_server(manager: ScyllaClusterManager, servers) -> ServerInfo:
+    coord_host_id = await get_topology_coordinator(manager)
+    host_ids = await gather_safely(*[manager.get_host_id(s.server_id) for s in servers])
+    return next(s for s, hid in zip(servers, host_ids) if hid == coord_host_id)
+
+
+async def test_truncate_basic(manager: ScyllaClusterManager):
+    """TRUNCATE goes through the raft log of each tablet: every tablet is empty afterwards, writes
+    issued after it are visible, and every replica records the truncate in system.raft_groups once
+    its state machine applies the entry."""
+    servers = await manager.servers_add(3, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE, auto_rack_dc='my_dc')
+    (cql, hosts) = await manager.get_ready_cql(servers)
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3} AND tablets = {'initial': 4} AND consistency = 'global'") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int);")
+        keys = range(200)
+        await asyncio.gather(*[cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({k}, {k});") for k in keys])
+
+        await cql.run_async(f"TRUNCATE TABLE {ks}.test")
+        assert await count_rows_by_key(cql, ks, 'test', keys) == 0
+
+        # The tablets keep taking writes right after the truncate
+        new_keys = range(1000, 1010)
+        await asyncio.gather(*[cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({k}, {k});") for k in new_keys])
+        assert await count_rows_by_key(cql, ks, 'test', new_keys) == len(new_keys)
+
+        # Success means every tablet's group committed its entry; a replica records the truncate
+        # only once its state machine applies it, which may be a moment later.
+        table_id = await manager.get_table_id(ks, 'test')
+        group_ids = {r.raft_group_id for r in await cql.run_async(f"SELECT raft_group_id FROM system.tablets WHERE table_id = {table_id}")}
+        assert len(group_ids) == 4
+        for host in hosts:
+            async def all_groups_recorded():
+                rows = await cql.run_async("SELECT group_id, last_truncate_request_id, truncate_index FROM system.raft_groups", host=host)
+                recorded = {r.group_id for r in rows if r.last_truncate_request_id is not None and r.truncate_index > 0}
+                return group_ids <= recorded or None
+            await wait_for(all_groups_recorded, time.time() + 60)
+
+
+async def wait_for_truncate_records(cql, group_ids, above: dict | None = None) -> dict:
+    """Waits until every group has a truncate_index above the one in `above` (0 if absent) and
+    returns them. The record is written by the state machine a moment after TRUNCATE returns."""
+    async def recorded():
+        rows = await cql.run_async("SELECT group_id, truncate_index FROM system.raft_groups")
+        indexes = {r.group_id: r.truncate_index for r in rows
+                   if r.group_id in group_ids and r.truncate_index and r.truncate_index > (above or {}).get(r.group_id, 0)}
+        return indexes if len(indexes) == len(group_ids) else None
+    return await wait_for(recorded, time.time() + 60)
+
+
+async def kill_and_restart(manager: ScyllaClusterManager, servers):
+    """A kill, not a shutdown: the memtables are not flushed, so the replay finds every write
+    of the test table in the commitlog. All servers stop before any starts."""
+    for s in servers:
+        await manager.server_stop(s.server_id, convict=False)
+    await asyncio.gather(*[manager.server_start(s.server_id) for s in servers])
+    return await manager.get_ready_cql(servers)
+
+
+@pytest.mark.parametrize("flush_table", [True, False])
+async def test_truncate_record_survives_replay(manager: ScyllaClusterManager, flush_table: bool):
+    """The node is killed while the commitlog still holds the writes the truncate dropped. The
+    record is durable by the time the truncate returns, so the replay drops the entries at or
+    below the recorded truncate index and keeps the writes after it, whether they are still in
+    the commitlog or already in an sstable the replayed truncate would otherwise delete."""
+    server = await manager.server_add(config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE)
+    (cql, hosts) = await manager.get_ready_cql([server])
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 4} AND consistency = 'global'") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int);")
+        keys = range(200)
+        await asyncio.gather(*[cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({k}, {k});") for k in keys])
+
+        await cql.run_async(f"TRUNCATE TABLE {ks}.test")
+        new_keys = range(1000, 1010)
+        await asyncio.gather(*[cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({k}, {k});") for k in new_keys])
+
+        table_id = await manager.get_table_id(ks, 'test')
+        group_ids = {r.raft_group_id for r in await cql.run_async(f"SELECT raft_group_id FROM system.tablets WHERE table_id = {table_id}")}
+        await wait_for_truncate_records(cql, group_ids)
+        if flush_table:
+            await manager.api.keyspace_flush(server.ip_addr, ks, 'test')
+
+        (cql, hosts) = await kill_and_restart(manager, [server])
+
+        assert await count_rows_by_key(cql, ks, 'test', keys) == 0
+        assert await count_rows_by_key(cql, ks, 'test', new_keys) == len(new_keys)
+
+
+@pytest.mark.parametrize("flush_table", [True, False])
+async def test_truncate_twice_survives_replay(manager: ScyllaClusterManager, flush_table: bool):
+    """Two truncates with writes between them, then a kill. The replay has to tell the second
+    truncate from a retry of the first and drop the writes between them too, keeping only the
+    writes after the second one, in the commitlog or already flushed."""
+    server = await manager.server_add(config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE)
+    (cql, hosts) = await manager.get_ready_cql([server])
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 4} AND consistency = 'global'") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int);")
+        table_id = await manager.get_table_id(ks, 'test')
+        group_ids = {r.raft_group_id for r in await cql.run_async(f"SELECT raft_group_id FROM system.tablets WHERE table_id = {table_id}")}
+
+        keys_a, keys_b, keys_c = range(100), range(1000, 1100), range(2000, 2010)
+        await asyncio.gather(*[cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({k}, {k});") for k in keys_a])
+        await cql.run_async(f"TRUNCATE TABLE {ks}.test")
+        first = await wait_for_truncate_records(cql, group_ids)
+        await asyncio.gather(*[cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({k}, {k});") for k in keys_b])
+        await cql.run_async(f"TRUNCATE TABLE {ks}.test")
+        await wait_for_truncate_records(cql, group_ids, above=first)
+        await asyncio.gather(*[cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({k}, {k});") for k in keys_c])
+        if flush_table:
+            await manager.api.keyspace_flush(server.ip_addr, ks, 'test')
+
+        (cql, hosts) = await kill_and_restart(manager, [server])
+
+        assert await count_rows_by_key(cql, ks, 'test', keys_a) == 0
+        assert await count_rows_by_key(cql, ks, 'test', keys_b) == 0
+        assert await count_rows_by_key(cql, ks, 'test', keys_c) == len(keys_c)
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_truncate_replays_entry_when_record_not_flushed(manager: ScyllaClusterManager):
+    """The node is killed after the tablet was emptied but before the truncate record was
+    written. The entry is still in the commitlog: the replay applies the writes it finds
+    below the entry and then the entry itself, which drops them again."""
+    server = await manager.server_add(config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE)
+    (cql, hosts) = await manager.get_ready_cql([server])
+    log = await manager.server_open_log(server.server_id)
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int);")
+        keys = range(200)
+        await asyncio.gather(*[cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({k}, {k});") for k in keys])
+
+        await manager.api.enable_injection(server.ip_addr, 'truncate_apply_before_record', one_shot=True)
+        trunc_future = cql.run_async(f"TRUNCATE TABLE {ks}.test")
+        await log.wait_for('truncating tablet')
+
+        # The TRUNCATE may still be waiting for the entry's apply; the kill ends it either way.
+        await manager.server_stop(server.server_id, convict=False)
+        trunc_future.cancel()
+        await manager.server_start(server.server_id)
+        (cql, hosts) = await manager.get_ready_cql([server])
+
+        assert await count_rows_by_key(cql, ks, 'test', keys) == 0
+        rows = await cql.run_async("SELECT truncate_index FROM system.raft_groups")
+        assert any(r.truncate_index for r in rows)
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_truncate_in_one_batch_with_writes_survives_replay(manager: ScyllaClusterManager):
+    """The followers are cut off while writes and the truncate are appended on the leader, so
+    once reconnected they get all of it in one batch whose header commit_idx is below the
+    writes. Nothing is written after it and every node is killed: the replay floor from the
+    batch headers is below the truncate, and the record alone has to keep the writes from
+    going back to raft and being applied again."""
+    servers = await manager.servers_add(3, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE, auto_rack_dc='my_dc')
+    (cql, hosts) = await manager.get_ready_cql(servers)
+    host_ids = {await manager.get_host_id(s.server_id): s for s in servers}
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3} AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int);")
+        table_id = await manager.get_table_id(ks, 'test')
+        group_id = str((await cql.run_async(f"SELECT raft_group_id FROM system.tablets WHERE table_id = {table_id}"))[0].raft_group_id)
+        await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES (1000, 1000);")
+
+        async def leader_of():
+            for s in servers:
+                try:
+                    r = await manager.api.get_raft_leader(s.ip_addr, group_id)
+                except Exception:
+                    continue
+                if r and uuid.UUID(r).int != 0:
+                    return r
+            return None
+        leader = host_ids[await wait_for(leader_of, time.time() + 60)]
+        followers = [s for s in servers if s.server_id != leader.server_id]
+        leader_log = await manager.server_open_log(leader.server_id)
+        mark = await leader_log.mark()
+
+        for f in followers:
+            await manager.api.enable_injection(f.ip_addr, "raft_drop_incoming_append_entries_for_specified_group",
+                                               one_shot=False, parameters={"value": group_id})
+        keys = range(20)
+        inserts = [cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({k}, {k});") for k in keys]
+        await asyncio.sleep(0.5)
+        trunc = cql.run_async(f"TRUNCATE TABLE {ks}.test")
+        await leader_log.wait_for("adding a truncate", from_mark=mark, timeout=60)
+        for f in followers:
+            await manager.api.disable_injection(f.ip_addr, "raft_drop_incoming_append_entries_for_specified_group")
+        await asyncio.gather(*inserts, trunc)
+
+        async def recorded_everywhere():
+            for h in hosts:
+                rows = await cql.run_async("SELECT group_id, truncate_index FROM system.raft_groups", host=h)
+                if not any(str(r.group_id) == group_id and r.truncate_index for r in rows):
+                    return None
+            return True
+        await wait_for(recorded_everywhere, time.time() + 60)
+        assert await count_rows_by_key(cql, ks, 'test', keys) == 0
+
+        (cql, hosts) = await kill_and_restart(manager, servers)
+        assert await count_rows_by_key(cql, ks, 'test', keys) == 0
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_truncate_coordinator_crash_dedup(manager: ScyllaClusterManager):
+    """The topology coordinator is killed right after the tablet's truncate entry is committed. The
+    new coordinator re-drives the request and the group gets a second entry with the same request
+    id, which the state machine applies as a no-op: a row written between the two entries survives."""
+    servers = await manager.servers_add(3, config=DEFAULT_CONFIG, cmdline=DEFAULT_CMDLINE, auto_rack_dc='my_dc')
+    (cql, hosts) = await manager.get_ready_cql(servers)
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3} AND tablets = {'initial': 1} AND consistency = 'global'") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int);")
+        keys = range(100)
+        await asyncio.gather(*[cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({k}, {k});") for k in keys])
+
+        coord = await get_topology_coordinator_server(manager, servers)
+        coord_log = await manager.server_open_log(coord.server_id)
+        other = next(s for s in servers if s != coord)
+        other_host = next(h for h in hosts if h.address == other.ip_addr)
+
+        await manager.api.enable_injection(coord.ip_addr, 'truncate_sc_crash_after_tablet_commit', one_shot=True)
+        trunc_future = cql.run_async(f"TRUNCATE TABLE {ks}.test", host=other_host)
+        await coord_log.wait_for('truncate_sc_crash_after_tablet_commit hit, killing the node')
+        await manager.server_stop(coord.server_id, convict=False)
+
+        # The entry is committed and two replicas are up, so the tablet serves reads and writes
+        # while the request waits for a new coordinator. This write is ordered after the first
+        # entry and a read observed it, so the entry the re-driven request adds must not drop it.
+        # The write goes to the group's leader, which may still be the killed node until the
+        # group elects a new one, so retry until it succeeds.
+        async def insert_marker_row():
+            try:
+                await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES (9999, 9999);", host=other_host)
+                return True
+            except (WriteFailure, WriteTimeout):
+                return None
+        await wait_for(insert_marker_row, time.time() + 60)
+        rows = await select_rows(cql, f"SELECT c FROM {ks}.test WHERE pk = 9999", host=other_host)
+        assert [r.c for r in rows] == [9999]
+
+        await manager.server_start(coord.server_id)
+        await trunc_future
+
+        assert await count_rows_by_key(cql, ks, 'test', keys) == 0
+        rows = await select_rows(cql, f"SELECT c FROM {ks}.test WHERE pk = 9999")
+        assert [r.c for r in rows] == [9999]
+
+        # The same two entries and the write between them are now replayed from the commitlog
+        # on every replica. The second entry must be a no-op there as well.
+        (cql, hosts) = await kill_and_restart(manager, servers)
+        assert await count_rows_by_key(cql, ks, 'test', keys) == 0
+        rows = await select_rows(cql, f"SELECT c FROM {ks}.test WHERE pk = 9999")
+        assert [r.c for r in rows] == [9999]
+

@@ -30,6 +30,7 @@
 #include <seastar/util/bool_class.hh>
 #include <seastar/core/metrics_registration.hh>
 #include <seastar/core/coroutine.hh>
+#include <seastar/core/when_all.hh>
 #include <seastar/coroutine/maybe_yield.hh>
 #include <seastar/coroutine/parallel_for_each.hh>
 #include <list>
@@ -48,9 +49,14 @@
 #include <seastar/core/coroutine.hh>
 #include <seastar/coroutine/all.hh>
 #include <seastar/coroutine/as_future.hh>
+#include "db/config.hh"
+#include "locator/abstract_replication_strategy.hh"
 #include "db/system_keyspace.hh"
 #include "service/storage_proxy.hh"
 #include "db/batchlog_manager.hh"
+#include "db/cluster_config_manager.hh"
+#include "db/cluster_config_registry.hh"
+#include "utils/exceptions.hh"
 #include "idl/repair.dist.hh"
 #include "readers/empty.hh"
 #include "readers/evictable.hh"
@@ -68,6 +74,8 @@
 #include "utils/error_injection.hh"
 #include "locator/tablets.hh"
 #include "gms/feature_service.hh"
+
+using namespace std::chrono_literals;
 
 extern logging::logger rlogger;
 
@@ -946,6 +954,9 @@ public:
     const repair_hash& working_row_buf_combined_hash() const {
         return _working_row_buf_combined_hash;
     }
+    size_t working_row_buf_size() const {
+        return _working_row_buf.size();
+    }
     bool use_rpc_stream() const {
         return is_rpc_stream_supported(_algo);
     }
@@ -1314,7 +1325,7 @@ private:
         }
         auto hash = _repair_hasher.do_hash_for_mf(*_repair_reader->get_current_dk(), mf);
         repair_row r(freeze(*_schema, mf), position_in_partition(mf.position()), _repair_reader->get_current_dk(), hash, is_dirty_on_master::no);
-        rlogger.trace("Reading: r.boundary={}, r.hash={}", r.boundary(), r.hash());
+        rlogger.trace("Reading: r.boundary={{ {}, {} }}, r.hash={}", r.get_dk_with_hash()->dk, r.position(), r.hash());
         auto sz = r.size();
         _metrics.row_from_disk_nr++;
         _metrics.row_from_disk_bytes += sz;
@@ -1541,7 +1552,8 @@ private:
         size_t row_buf_bytes = co_await row_buf_size();
         std::optional<repair_sync_boundary> sb_max;
         if (!_row_buf.empty()) {
-            sb_max = _row_buf.back().boundary();
+            const auto& last = _row_buf.back();
+            sb_max = repair_sync_boundary{last.get_dk_with_hash()->dk, last.position()};
         }
         rlogger.debug("get_sync_boundary: Got nr={} rows, sb_max={}, row_buf_size={}, repair_hash={}, skipped_sync_boundary={}",
                       new_rows_nr, sb_max, row_buf_bytes, row_buf_combined_hash, skipped_sync_boundary);
@@ -1549,7 +1561,8 @@ private:
     }
 
     future<> move_row_buf_to_working_row_buf() {
-        if (_cmp(_row_buf.back().boundary(), *_current_sync_boundary) <= 0) {
+        const auto& last = _row_buf.back();
+        if (_cmp(last.get_dk_with_hash()->dk, last.position(), _current_sync_boundary->pk, _current_sync_boundary->position) <= 0) {
             // Fast path
             _working_row_buf.swap(_row_buf);
             co_return;
@@ -1563,7 +1576,7 @@ private:
             // _current_sync_boundary], _row_buf contains rows within
             // (_current_sync_boundary, ...]
             repair_row& r = *it;
-            if (_cmp(r.boundary(), *_current_sync_boundary) <= 0) {
+            if (_cmp(r.get_dk_with_hash()->dk, r.position(), _current_sync_boundary->pk, _current_sync_boundary->position) <= 0) {
                 break;
             }
             _working_row_buf.push_front(std::move(r));
@@ -1675,8 +1688,9 @@ private:
             // Both row_diff and _working_row_buf and are ordered, merging
             // two sored list to make sure the combination of row_diff
             // and _working_row_buf are ordered.
-            utils::merge_to_gently(_working_row_buf, row_diff,
-                 [this] (const repair_row& x, const repair_row& y) { return _cmp(x.boundary(), y.boundary()) < 0; });
+            utils::merge_to_gently(_working_row_buf, row_diff, [this](const repair_row& x, const repair_row& y) {
+                return _cmp(x.get_dk_with_hash()->dk, x.position(), y.get_dk_with_hash()->dk, y.position()) < 0;
+            });
             for (auto& r : row_diff) {
                 thread::maybe_yield();
                 _working_row_buf_combined_hash.add(r.hash());
@@ -2751,10 +2765,10 @@ static future<> repair_get_full_row_hashes_with_rpc_stream_handler(
         uint32_t repair_meta_id,
         rpc::sink<repair_hash_with_cmd> sink,
         rpc::source<repair_stream_cmd> source) {
+    bool error = false;
     std::exception_ptr outer_exception;
     try {
         while (std::optional<std::tuple<repair_stream_cmd>> status_opt = co_await source()) {
-            bool error = false;
             std::exception_ptr ep;
             try {
                 if (error) {
@@ -2810,7 +2824,7 @@ future<repair_update_system_table_response> repair_service::repair_update_system
         db::replay_position high_rp;
         auto t = local_db.get_tables_metadata().get_table_if_exists(req.table_uuid);
         if (t) {
-            high_rp = t->highest_flushed_replay_position();
+            high_rp = t->highest_flushed_replay_position(req.range);
             co_await _sys_ks.local().save_commitlog_cleanup_record(req.table_uuid, req.range, high_rp);
         }
         auto& gc_state = local_db.get_compaction_manager().get_shared_tombstone_gc_state();
@@ -2828,6 +2842,20 @@ future<repair_update_system_table_response> repair_service::repair_update_system
     ent.range_end = dht::token::to_int64(range_end);
     co_await _sys_ks.local().update_repair_history(std::move(ent));
     co_return repair_update_system_table_response();
+}
+
+bool repair_service::discard_unreplayed_hints_enabled() const {
+    const auto name = db::cluster_config_registry::option_name::repair_hints_batchlog_flush_discard_unreplayed_hints;
+    const auto* option = db::cluster_config_registry::find(name);
+    if (!option) {
+        on_internal_error(rlogger, format("{} is not a registered cluster config option", name));
+    }
+    // The option is on by default, so its default would take effect on an upgraded node while
+    // the others still wait for the hints it discards. Treat it as off until every node knows it.
+    if (!db::cluster_config_registry::is_supported(*option, _sp.local().features()) || !_cluster_config.local().is_ready()) {
+        return false;
+    }
+    return _cluster_config.local().resolve_boolean_config(*option, {});
 }
 
 future<repair_flush_hints_batchlog_response> repair_service::repair_flush_hints_batchlog_handler(gms::inet_address from, repair_flush_hints_batchlog_request req) {
@@ -2858,9 +2886,44 @@ future<repair_flush_hints_batchlog_response> repair_service::repair_flush_hints_
             co_await coroutine::all(
                 [this, &from, &req, &sync_point, &deadline] () -> future<> {
                     rlogger.info("repair[{}]: Started to flush hints for repair_flush_hints_batchlog_request from node={}", req.repair_uuid, from);
-                    co_await _sp.local().wait_for_hint_sync_point(std::move(sync_point), deadline);
+                    // Read once: a discard without the flush below would take the hints written since.
+                    bool discard_enabled = discard_unreplayed_hints_enabled();
+                    if (discard_enabled) {
+                        // Segments are discarded whole: closing the current ones right after creating the
+                        // sync point keeps the hints written from now on out of a later discard.
+                        auto flush = co_await coroutine::as_future(_sp.local().flush_hints());
+                        if (flush.failed()) {
+                            rlogger.warn("repair[{}]: Failed to close the hint segments for repair_flush_hints_batchlog_request from node={}, not discarding hints on a timeout: {}",
+                                    req.repair_uuid, from, flush.get_exception());
+                            discard_enabled = false;
+                        }
+                    }
+                    using hint_kind = service::storage_proxy::hint_kind;
+                    // Only regular hints can be discarded, so they are waited for separately.
+                    auto [regular, view] = co_await when_all(
+                            _sp.local().wait_for_hint_sync_point(sync_point, deadline, hint_kind::regular),
+                            _sp.local().wait_for_hint_sync_point(sync_point, deadline, hint_kind::view));
+                    // View hints are never discarded, so while they hold the flush back, the next repair
+                    // would wait for them anyway and discarding regular hints would gain nothing.
+                    if (view.failed()) {
+                        regular.ignore_ready_future();
+                        co_await coroutine::return_exception_ptr(view.get_exception());
+                    }
+                    if (regular.failed()) {
+                        auto ex = regular.get_exception();
+                        if (try_catch<timed_out_error>(ex) && discard_enabled) {
+                            rlogger.warn("repair[{}]: Timed out flushing hints for repair_flush_hints_batchlog_request from node={}, discarding the hints written before the request",
+                                    req.repair_uuid, from);
+                            // The timeout is what the coordinator has to see, a failed discard is only logged.
+                            auto discard = co_await coroutine::as_future(_sp.local().discard_hint_segments_up_to(sync_point));
+                            if (discard.failed()) {
+                                rlogger.warn("repair[{}]: Failed to discard the hints for repair_flush_hints_batchlog_request from node={}: {}",
+                                        req.repair_uuid, from, discard.get_exception());
+                            }
+                        }
+                        co_await coroutine::return_exception_ptr(std::move(ex));
+                    }
                     rlogger.info("repair[{}]: Finished to flush hints for repair_flush_hints_batchlog_request from node={}", req.repair_uuid, from);
-                    co_return;
                 },
                 [this, now, cache_disabled, &flush_time, &cache_time, &from, &req, &all_replayed, batchlog_deadline] () -> future<>  {
                     rlogger.info("repair[{}]: Started to flush batchlog for repair_flush_hints_batchlog_request from node={}", req.repair_uuid, from);
@@ -3526,10 +3589,15 @@ private:
             // sequentially because the rows from repair follower 1 to
             // repair master might reduce the amount of missing data
             // between repair master and repair follower 2.
-            repair_hash_set set_diff = get_set_diff(master.peer_row_hash_sets(node_idx), master.working_row_hashes().get());
-            // Request missing sets from peer node
-            rlogger.debug("Before get_row_diff to node {}, local={}, peer={}, set_diff={}",
-                    node, master.working_row_hashes().get().size(), master.peer_row_hash_sets(node_idx).size(), set_diff.size());
+            repair_hash_set set_diff;
+            {
+                // Scoped so the local hash set is freed before the fetch.
+                auto local_hashes = master.working_row_hashes().get();
+                set_diff = get_set_diff(master.peer_row_hash_sets(node_idx), local_hashes);
+                // Request missing sets from peer node
+                rlogger.debug("Before get_row_diff to node {}, local={}, peer={}, set_diff={}",
+                        node, local_hashes.size(), master.peer_row_hash_sets(node_idx).size(), set_diff.size());
+            }
             // If we need to pull all rows from the peer. We can avoid
             // sending the row hashes on wire by setting needs_all_rows flag.
             auto needs_all_rows = repair_meta::needs_all_rows_t(set_diff.size() == master.peer_row_hash_sets(node_idx).size());
@@ -3542,7 +3610,7 @@ private:
                 master.get_row_diff(std::move(set_diff), needs_all_rows, node, node_idx, dst_cpu_id);
                 ns.state = repair_state::get_row_diff_finished;
             }
-            rlogger.debug("After get_row_diff node {}, hash_sets={}", master.myhostid(), master.working_row_hashes().get().size());
+            rlogger.debug("After get_row_diff node {}, rows={}", master.myhostid(), master.working_row_buf_size());
           } catch (...) {
             rlogger.warn("repair[{}]: get_row_diff: got error from node={}, keyspace={}, table={}, range={}, error={}",
                     _rstate.global_repair_id.uuid(), node, _rstate.get_keyspace(), _cf_name, _range, std::current_exception());
@@ -3944,6 +4012,7 @@ repair_service::repair_service(sharded<service::topology_state_machine>& tsm,
         sharded<db::view::view_building_worker>& vbw,
         tasks::task_manager& tm,
         service::migration_manager& mm,
+        sharded<db::cluster_config_manager>& ccm,
         size_t max_repair_memory,
         config cfg)
     : _tsm(tsm)
@@ -3957,6 +4026,7 @@ repair_service::repair_service(sharded<service::topology_state_machine>& tsm,
     , _view_building_worker(vbw)
     , _repair_module(seastar::make_shared<repair::task_manager_module>(tm, *this, max_repair_memory))
     , _mm(mm)
+    , _cluster_config(ccm)
     , _node_ops_metrics(_repair_module)
     , _max_repair_memory(max_repair_memory)
     , _memory_sem(max_repair_memory)

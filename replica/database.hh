@@ -8,7 +8,8 @@
 
 #pragma once
 
-#include "locator/abstract_replication_strategy.hh"
+#include "locator/abstract_replication_strategy_fwd.hh"
+#include "locator/token_metadata.hh"
 #include "index/secondary_index_manager.hh"
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/sstring.hh>
@@ -39,7 +40,7 @@
 #include "db/commitlog/replay_position.hh"
 #include "db/commitlog/commitlog_types.hh"
 #include "schema/schema_fwd.hh"
-#include "db/view/view.hh"
+#include "mutation/frozen_mutation.hh"
 #include "db/snapshot-ctl.hh"
 #include "memtable.hh"
 #include "db/row_cache.hh"
@@ -61,7 +62,7 @@
 #include <unordered_set>
 #include "utils/error_injection.hh"
 #include "utils/updateable_value.hh"
-#include "readers/multishard.hh"
+#include "readers/multishard_fwd.hh"
 #include "data_dictionary/user_types_metadata.hh"
 #include "data_dictionary/keyspace_metadata.hh"
 #include "data_dictionary/data_dictionary.hh"
@@ -70,16 +71,18 @@
 #include "sstables/generation_type.hh"
 #include "db/rate_limiter.hh"
 #include "db/operation_type.hh"
-#include "locator/tablets.hh"
+#include "locator/tablet_types.hh"
 #include "utils/serialized_action.hh"
 #include "compaction/compaction_fwd.hh"
-#include "compaction_group.hh"
+#include "replica/compaction_group_fwd.hh"
+#include "replica/database_config.hh"
 #include "service/qos/qos_configuration_change_subscriber.hh"
 #include "replica/tables_metadata_lock.hh"
 #include "service/topology_guard.hh"
 #include "utils/disk_space_monitor.hh"
 #include "utils/file_size_stats.hh"
 #include "db/large_data_handler.hh"
+#include "service/topology_state_machine_fwd.hh"
 
 class cell_locker;
 class cell_locker_stats;
@@ -572,6 +575,7 @@ private:
     sstables::sstables_manager& _sstables_manager;
     secondary_index::secondary_index_manager _index_manager;
     bool _compaction_disabled_by_user = false;
+    std::optional<std::chrono::seconds> _scrub_period;
     bool _tombstone_gc_enabled = true;
     utils::phased_barrier _flush_barrier;
     std::vector<view_ptr> _views;
@@ -631,6 +635,8 @@ private:
     sstables::shared_sstable make_sstable(sstables::sstable_state state);
     sstables::shared_sstable make_sstable(sstables::sstable_state state, sstables::sstable_version_types version);
 
+    future<> flush_on_timer();
+
 public:
     void on_flush_timer();
     void deregister_metrics();
@@ -645,8 +651,11 @@ public:
                                           sstables::offstrategy offstrategy = sstables::offstrategy::no);
     future<> add_sstables_and_update_cache(const std::vector<sstables::shared_sstable>& ssts);
 
-    logstor::logstor_group& get_logstor_group(dht::token token);
     logstor::logstor_group& get_logstor_group(logstor::log_segment_id seg_id, dht::token first_token, dht::token last_token);
+    // Return the logstor group of the token or of the token range, or nullptr if this shard has
+    // none.
+    logstor::logstor_group* maybe_get_logstor_group(dht::token token);
+    logstor::logstor_group* maybe_get_logstor_group(dht::token first_token, dht::token last_token);
 
     // Restricted to new sstables produced by external processes such as repair.
     // The sstable might undergo split if table is in split mode.
@@ -1047,7 +1056,10 @@ public:
     api::timestamp_type min_memtable_timestamp() const;
     api::timestamp_type min_memtable_live_timestamp() const;
     api::timestamp_type min_memtable_live_row_marker_timestamp() const;
-    api::timestamp_type get_max_timestamp_for_tablet(locator::tablet_id) const;
+    // Returns the highest timestamp this shard has stored for tokens in `range`. An upper bound: it
+    // covers the whole of every storage group the range overlaps. Nullopt if this shard stores
+    // nothing overlapping the range, i.e. no tablet owning such tokens is served here.
+    std::optional<api::timestamp_type> get_max_timestamp_for_token_range(dht::token_range range) const;
 
     const row_cache& get_row_cache() const {
         return _cache;
@@ -1112,7 +1124,7 @@ private:
     future<> clear_inactive_reads_for_tablet(database& db, storage_group& sg);
     future<> stop_compaction_groups(storage_group& sg);
     future<> flush_compaction_groups(storage_group& sg);
-    future<> cleanup_compaction_groups(database& db, db::system_keyspace& sys_ks, locator::tablet_id tid, storage_group& sg);
+    future<> cleanup_compaction_groups(db::system_keyspace& sys_ks, locator::tablet_id tid, storage_group& sg);
 public:
     future<> cleanup_tablet(database&, db::system_keyspace&, locator::tablet_id);
     // For tests only.
@@ -1207,7 +1219,15 @@ public:
     future<bool> snapshot_exists(sstring name);
 
     db::replay_position set_low_replay_position_mark();
+    // The highest replay position flushed to sstables on this shard, across
+    // the whole table. It is updated when a memtable is sealed, before its
+    // sstable is written, so it is only meaningful after an awaited flush.
     db::replay_position highest_flushed_replay_position() const;
+    // The highest replay position at or below which every mutation of the
+    // given token range on this shard is in an sstable. Unlike the overload
+    // above, it only counts completed flushes, so it is safe to read at any
+    // time. Invalid if some storage group of the range was never flushed.
+    db::replay_position highest_flushed_replay_position(const dht::token_range&) const;
 
     future<std::pair<std::vector<sstables::shared_sstable>, sstable_list_permit>> snapshot_sstables();
 
@@ -1222,9 +1242,7 @@ public:
         _config.enable_incremental_backups = val;
     }
 
-    bool uses_static_sharding() const {
-        return !_erm || _erm->get_replication_strategy().is_vnode_based();
-    }
+    bool uses_static_sharding() const;
 
     /*!
      * \brief get sstables by key
@@ -1350,12 +1368,23 @@ public:
       return _compaction_disabled_by_user;
     }
 
+    std::optional<std::chrono::seconds> scrub_period() const noexcept {
+        return _scrub_period;
+    }
+
+    void set_scrub_period(std::optional<std::chrono::seconds> period);
+
     utils::phased_barrier::operation write_in_progress() {
         return _pending_writes_phaser.start();
     }
 
     future<> await_pending_writes() noexcept {
         return _pending_writes_phaser.advance_and_await();
+    }
+
+    // database::drain() closes it before table::stop() does.
+    future<> close_writes() noexcept {
+        return _pending_writes_phaser.is_closed() ? make_ready_future() : _pending_writes_phaser.close();
     }
 
     size_t writes_in_progress() const {
@@ -1380,6 +1409,11 @@ public:
 
     future<> await_pending_streams() noexcept {
         return _pending_streams_phaser.advance_and_await();
+    }
+
+    // database::drain() closes it before table::stop() does.
+    future<> close_streams() noexcept {
+        return _pending_streams_phaser.is_closed() ? make_ready_future() : _pending_streams_phaser.close();
     }
 
     size_t streams_in_progress() const {
@@ -1641,9 +1675,7 @@ public:
     // Get the keyspace static effective replication map, for non-tablets keyspaces
     locator::static_effective_replication_map_ptr get_static_effective_replication_map() const;
 
-    bool uses_tablets() const {
-        return _replication_strategy->uses_tablets();
-    }
+    bool uses_tablets() const;
 
     column_family::config make_column_family_config(const schema& s, const database& db) const;
     void add_or_update_column_family(const schema_ptr& s);
@@ -1661,25 +1693,6 @@ public:
 
 using no_such_keyspace = data_dictionary::no_such_keyspace;
 using no_such_column_family = data_dictionary::no_such_column_family;
-
-struct database_config {
-    seastar::scheduling_group memtable_scheduling_group;
-    seastar::scheduling_group memtable_to_cache_scheduling_group; // FIXME: merge with memtable_scheduling_group
-    seastar::scheduling_group compaction_scheduling_group;
-    seastar::scheduling_group maintenance_compaction_scheduling_group;
-    seastar::scheduling_group memory_compaction_scheduling_group;
-    seastar::scheduling_group logstor_compaction_scheduling_group;
-    seastar::scheduling_group statement_scheduling_group;
-    seastar::scheduling_group streaming_scheduling_group;
-    seastar::scheduling_group maintenance_scheduling_group;
-    seastar::scheduling_group gossip_scheduling_group;
-    seastar::scheduling_group commitlog_scheduling_group;
-    seastar::scheduling_group schema_commitlog_scheduling_group;
-    seastar::scheduling_group backup_scheduling_group;
-    // Shared by the Alternator export to S3 and import from S3 jobs.
-    seastar::scheduling_group export_import_scheduling_group;
-    size_t available_memory;
-};
 
 struct string_pair_eq {
     using is_transparent = void;
@@ -1836,6 +1849,9 @@ private:
     // Declared ahead of the tables, since a logstor table holds a pointer to it and its compaction
     // groups reach for its compaction manager as they are destroyed, so it has to outlive them.
     std::unique_ptr<logstor::logstor> _logstor;
+    // The tables of this shard as logstor recovery and the adoption of a streamed segment see them.
+    // Set with _logstor.
+    std::unique_ptr<logstor::recovery_catalog> _logstor_catalog;
 
     // By pointer, so that rehashing does not move keyspaces: tables link to theirs by address.
     flat_hash_map<sstring, std::unique_ptr<keyspace>> _keyspaces;
@@ -1938,6 +1954,8 @@ private:
     auto sum_read_concurrency_sem_stat(std::invocable<reader_concurrency_semaphore::stats&> auto stats_member);
 
     future<db::large_data_violation_type> do_apply(schema_ptr, const frozen_mutation&, tracing::trace_state_ptr tr_state, db::timeout_clock::time_point timeout, db::commitlog_force_sync sync, db::per_partition_rate_limit::info rate_limit_info, bool skip_large_data_guardrails);
+    // Takes no table write phaser, unlike do_apply(): its callers write only
+    // system tables, which drain() does not close.
     future<> do_apply_many(const utils::chunked_vector<frozen_mutation>&, db::timeout_clock::time_point timeout);
     future<> apply_with_commitlog(column_family& cf, const mutation& m, db::timeout_clock::time_point timeout);
 
@@ -2237,11 +2255,17 @@ public:
     static future<> flush_logstor_separator_on_all_shards(sharded<database>& sharded_db);
     future<> flush_logstor_separator(std::optional<logstor::segment_sequence> seq_num = std::nullopt);
     size_t get_logstor_memory_usage() const;
+    // Only valid when logstor is used.
+    logstor::recovery_catalog& logstor_catalog() noexcept {
+        return *_logstor_catalog;
+    }
     size_t get_logstor_index_entries_memory_usage() const;
     void update_dirty_memory_threshold(size_t reserved_memory);
     // Space the logstor segments holding data take on this shard, which is less than the space of
     // the files logstor has allocated to hold them. Zero when logstor is unused.
     uint64_t get_logstor_disk_space_used() const;
+    // Space the logstor files of this shard take from the filesystem. Zero when logstor is unused.
+    uint64_t logstor_space_on_disk() const;
 
     // Space the storage of this shard takes on disk, which is what a node reports as its load: the
     // sstables of all its tables plus the logstor segments holding their data. Slightly more than
@@ -2474,72 +2498,3 @@ mutation_reader make_tablet_streaming_reader(
         std::optional<size_t> buffer_size = {});
 
 bool is_internal_keyspace(std::string_view name);
-
-class streaming_reader_lifecycle_policy
-    : public reader_lifecycle_policy
-        , public enable_shared_from_this<streaming_reader_lifecycle_policy> {
-
-    template <typename T>
-    using foreign_unique_ptr = foreign_ptr<std::unique_ptr<T>>;
-
-    struct reader_context {
-        foreign_ptr<lw_shared_ptr<const dht::partition_range>> range;
-        foreign_unique_ptr<utils::phased_barrier::operation> read_operation;
-        reader_concurrency_semaphore* semaphore;
-    };
-    sharded<replica::database>& _db;
-    table_id _table_id;
-    gc_clock::time_point _compaction_time;
-    std::vector<reader_context> _contexts;
-public:
-    streaming_reader_lifecycle_policy(sharded<replica::database>& db, table_id table_id, gc_clock::time_point compaction_time)
-        : _db(db)
-        , _table_id(table_id)
-        , _compaction_time(compaction_time)
-        , _contexts(this_smp_shard_count()) {
-    }
-    virtual mutation_reader create_reader(
-        schema_ptr schema,
-        reader_permit permit,
-        const dht::partition_range& range,
-        const query::partition_slice& slice,
-        tracing::trace_state_ptr,
-        mutation_reader::forwarding fwd_mr) override {
-        const auto shard = this_shard_id();
-        auto& cf = _db.local().find_column_family(schema);
-
-        _contexts[shard].range = make_foreign(make_lw_shared<const dht::partition_range>(range));
-        _contexts[shard].read_operation = make_foreign(std::make_unique<utils::phased_barrier::operation>(cf.read_in_progress()));
-        _contexts[shard].semaphore = &cf.streaming_read_concurrency_semaphore();
-
-        return cf.make_streaming_reader(std::move(schema), std::move(permit), *_contexts[shard].range, slice, fwd_mr, _compaction_time);
-    }
-    virtual const dht::partition_range* get_read_range() const override {
-        const auto shard = this_shard_id();
-        return _contexts[shard].range.get();
-    }
-    virtual void update_read_range(lw_shared_ptr<const dht::partition_range> range) override {
-        const auto shard = this_shard_id();
-        _contexts[shard].range = make_foreign(std::move(range));
-    }
-    virtual future<> destroy_reader(stopped_reader reader) noexcept override {
-        auto ctx = std::move(_contexts[this_shard_id()]);
-        auto reader_opt = ctx.semaphore->unregister_inactive_read(std::move(reader.handle));
-        if  (!reader_opt) {
-            return make_ready_future<>();
-        }
-        return reader_opt->close().finally([ctx = std::move(ctx)] {});
-    }
-    virtual reader_concurrency_semaphore& semaphore() override {
-        const auto shard = this_shard_id();
-        if (!_contexts[shard].semaphore) {
-            auto& cf = _db.local().find_column_family(_table_id);
-            _contexts[shard].semaphore = &cf.streaming_read_concurrency_semaphore();
-        }
-        return *_contexts[shard].semaphore;
-    }
-    virtual future<reader_permit> obtain_reader_permit(schema_ptr schema, const char* const description, db::timeout_clock::time_point timeout, tracing::trace_state_ptr trace_ptr) override {
-        auto& cf = _db.local().find_column_family(_table_id);
-        return semaphore().obtain_permit(schema, description, cf.estimate_read_memory_cost(), timeout, std::move(trace_ptr));
-    }
-};

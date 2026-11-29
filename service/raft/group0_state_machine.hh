@@ -9,6 +9,7 @@
 
 #include <seastar/core/gate.hh>
 #include <seastar/core/abort_source.hh>
+#include <seastar/util/noncopyable_function.hh>
 #include <unordered_map>
 
 #include "data_dictionary/data_dictionary.hh"
@@ -234,15 +235,25 @@ class group0_state_machine : public raft_state_machine {
     // mutations of a single command atomically, in a single commitlog entry -
     // therefore, we should not observe broken invariants in the schema module.
     bool _in_memory_state_machine_enabled;
+    // Whether non-system keyspaces are loaded, so the in-memory state built
+    // from their schemas (see do_reload_schema_dependent_state()) can be loaded.
+    bool _schema_dependent_state_enabled;
 
+    // Stops the group 0 raft server on this node, the same way an error from apply() does.
+    noncopyable_function<void(std::exception_ptr)> _on_fatal_error;
+
+    // Makes the read_apply mutex unavailable to everyone after a change was only partially applied.
+    void fail();
     modules_to_reload get_modules_to_reload(const utils::chunked_vector<canonical_mutation>& mutations);
     future<> reload_modules(modules_to_reload modules);
     future<> merge_and_apply(group0_state_machine_merger& merger);
     future<> reload_state();
     future<> sync_audit_known_entities();
+    future<> do_reload_schema_dependent_state();
 public:
     group0_state_machine(raft_group0_client& client, migration_manager& mm, storage_proxy& sp, storage_service& ss,
-            gms::gossiper& gossiper, gms::feature_service& feat, bool enable_immediately);
+            gms::gossiper& gossiper, gms::feature_service& feat, bool enable_immediately,
+            noncopyable_function<void(std::exception_ptr)> on_fatal_error);
     future<> apply(raft::log_entry_ptr_list commands) override;
     future<raft::snapshot_id> take_snapshot() override;
     void drop_snapshot(raft::snapshot_id id) override;
@@ -250,6 +261,10 @@ public:
     future<> transfer_snapshot(raft::server_id from_id, raft::snapshot_descriptor snp) override;
     future<> abort() override;
     future<> enable_in_memory_state_machine();
+    // Load the in-memory state built from non-system table schemas. Called
+    // once non-system keyspaces are loaded; reload_state() includes this
+    // state from then on.
+    future<> reload_schema_dependent_state();
 };
 
 bool should_flush_system_topology_after_applying(const mutation& mut, const data_dictionary::database db);

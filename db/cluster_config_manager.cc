@@ -8,6 +8,7 @@
 
 #include "db/cluster_config_manager.hh"
 
+#include <algorithm>
 #include <utility>
 
 #include <seastar/core/coroutine.hh>
@@ -16,6 +17,7 @@
 #include <seastar/core/when_all.hh>
 
 #include <fmt/chrono.h>
+#include <fmt/ranges.h>
 
 #include "cql3/query_processor.hh"
 #include "cql3/untyped_result_set.hh"
@@ -71,6 +73,16 @@ void cluster_config_manager::config_callback_registration::unregister() noexcept
     _callback_id = 0;
 }
 
+future<> cluster_config_manager::config_callback_registration::stop() {
+    if (!_owner) {
+        return make_ready_future<>();
+    }
+    auto& owner = *_owner;
+    const auto callback_id = _callback_id;
+    unregister();
+    return owner.wait_for_callback_invocation(callback_id);
+}
+
 cluster_config_manager::config_change_listener::config_change_listener(cluster_config_manager& owner) noexcept
     : _owner(owner) {
 }
@@ -123,7 +135,9 @@ future<> cluster_config_manager::stop() {
     // indexes into _config_callbacks after resuming, so clearing the vector first would leave
     // it reading freed storage.
     co_await _gate.close();
-    _config_callbacks.clear();
+    // Empty the member before the entries are destroyed: a closure that owns a registration
+    // unregisters it from its destructor.
+    auto callbacks = std::exchange(_config_callbacks, {});
 }
 
 future<> cluster_config_manager::refresh() {
@@ -155,6 +169,16 @@ future<> cluster_config_manager::wait_until_ready() {
 }
 
 cluster_config_manager::config_callback_registration cluster_config_manager::register_config_callback(sstring config_name, config_callback_function on_change) {
+    // A registration made before this shard's first pass is delivered by that pass, and one
+    // made while a pass runs here is picked up by it (the pass re-reads the vector size).
+    // One made between passes would otherwise get nothing until the next config write, so
+    // it requests a pass of its own; change detection keeps that pass from re-delivering
+    // what the other entries already got. Requested before the push_back so a failure here
+    // leaves no entry behind; nothing yields between the two, so the pass cannot start in
+    // between.
+    if (_callback_pass_started && !_callbacks_in_progress) {
+        request_refresh_from_this_shard(config_name);
+    }
     const auto callback_id = ++_next_callback_id;
     _config_callbacks.push_back(config_callback{
         .id = callback_id,
@@ -165,6 +189,31 @@ cluster_config_manager::config_callback_registration cluster_config_manager::reg
     // The handle's constructor is noexcept, so nothing past the push_back can fail and
     // leave an entry without an owner.
     return config_callback_registration(*this, callback_id);
+}
+
+// Requests a full pass: the cache reload on shard 0 and a callback sweep on every shard.
+// That is more than the one new entry needs, but a late registration is rare and this
+// reuses the only path that runs callbacks, so no second delivery path has to be
+// serialized against the refresh fiber.
+void cluster_config_manager::request_refresh_from_this_shard(std::string_view config_name) {
+    if (this_shard_id() == 0) {
+        request_refresh();
+        return;
+    }
+    // Hop to shard 0 in the background, under this shard's gate so stop() joins the hop
+    // before sharded<>::stop() can destroy the shard 0 instance. After stop() the request
+    // is dropped: nothing would be delivered anyway.
+    if (_gate.is_closed()) {
+        return;
+    }
+    (void)with_gate(_gate, [this] {
+        return _owner.invoke_on(0, [] (cluster_config_manager& manager) {
+            manager.request_refresh();
+        });
+    }).handle_exception([config_name = sstring(config_name)] (std::exception_ptr ep) {
+        cluster_config_logger.warn("Failed to request a cluster config refresh for a new '{}' callback,"
+                " it is delivered on the next config change: {}", config_name, ep);
+    });
 }
 
 void cluster_config_manager::request_refresh() {
@@ -217,6 +266,13 @@ future<> cluster_config_manager::refresh_fiber() {
             co_await _owner.invoke_on_all([&caches] (cluster_config_manager& manager) {
                 return manager.apply_refresh(caches);
             });
+            if (cluster_config_logger.is_enabled(logging::log_level::debug)) {
+                std::vector<sstring> cluster_scope;
+                for (const auto& [name, value] : caches.cluster_configs) {
+                    cluster_scope.push_back(format("{}={}", name, value));
+                }
+                cluster_config_logger.debug("Refreshed cluster config cache, cluster scope: {}", fmt::join(cluster_scope, ", "));
+            }
         } catch (...) {
             failure = std::current_exception();
         }
@@ -284,16 +340,17 @@ future<> cluster_config_manager::run_config_callbacks() {
         utils::on_internal_error("cluster config callback pass started while a previous pass is still running");
     }
     _callbacks_in_progress = true;
+    _callback_pass_started = true;
     auto cleanup_callbacks = seastar::defer([this] noexcept {
         _callbacks_in_progress = false;
         sweep_unregistered_callbacks();
     });
 
-    // Callbacks registered while this pass runs are appended past callback_count and get
-    // their first delivery on the next pass. The vector never shrinks during a pass:
-    // unregistration only clears the registered flag and the sweep waits for the pass to end.
-    const auto callback_count = _config_callbacks.size();
-    for (size_t callback_idx = 0; callback_idx < callback_count; ++callback_idx) {
+    // The size is re-read on every iteration: callbacks registered while this pass runs are
+    // appended at the end and delivered by this same pass. The vector never shrinks during
+    // a pass: unregistration only clears the registered flag and the sweep waits for the
+    // pass to end.
+    for (size_t callback_idx = 0; callback_idx < _config_callbacks.size(); ++callback_idx) {
         if (!_config_callbacks[callback_idx].registered) {
             continue;
         }
@@ -350,6 +407,13 @@ future<> cluster_config_manager::run_config_callbacks() {
             // be idempotent.
             const auto& last_pushed = _config_callbacks[callback_idx].last_pushed;
             if (auto it = last_pushed.find(target); it == last_pushed.end() || it->second != resolved) {
+                _invoking_callback_id = _config_callbacks[callback_idx].id;
+                auto invocation_done = seastar::defer([this] noexcept {
+                    _invoking_callback_id = 0;
+                    if (auto done = std::exchange(_invocation_done, std::nullopt)) {
+                        done->set_value();
+                    }
+                });
                 co_await on_change(ctx, resolved);
             }
             pushed_this_pass.emplace(std::move(target), std::move(resolved));
@@ -375,10 +439,30 @@ void cluster_config_manager::unregister_config_callback(uint64_t callback_id) no
     }
 }
 
+// The returned future does not refer to the manager, so a waiter may resume after the
+// manager is stopped.
+future<> cluster_config_manager::wait_for_callback_invocation(uint64_t callback_id) {
+    if (_invoking_callback_id != callback_id) {
+        return make_ready_future<>();
+    }
+    if (!_invocation_done) {
+        _invocation_done.emplace();
+    }
+    return _invocation_done->get_shared_future();
+}
+
 void cluster_config_manager::sweep_unregistered_callbacks() noexcept {
-    std::erase_if(_config_callbacks, [] (const config_callback& callback) {
-        return !callback.registered;
+    // Removes the unregistered entries, destroying each one only after it has left the
+    // vector: a closure may own another registration, whose destructor re-enters
+    // unregister_config_callback() and sweeps again.
+    std::stable_partition(_config_callbacks.begin(), _config_callbacks.end(), [] (const config_callback& callback) {
+        return callback.registered;
     });
+    while (!_config_callbacks.empty() && !_config_callbacks.back().registered) {
+        config_callback removed;
+        std::swap(removed, _config_callbacks.back());
+        _config_callbacks.pop_back();
+    }
 }
 
 future<cluster_config_manager::scope_caches> cluster_config_manager::load_caches() {
@@ -517,6 +601,21 @@ std::optional<sstring> cluster_config_manager::resolve_config(std::string_view c
     return get_cluster_config(config_name);
 }
 
+namespace {
+
+// A db_config option's effective value lives in db::config, and its fallback when no scope
+// stores an override is the node's own db::config value rather than the registry default,
+// so the typed accessors would hand a consumer the wrong value for it.
+void check_not_db_config(const cluster_config_registry::option& opt) {
+    if (opt.kind == cluster_config_registry::option_kind::db_config) {
+        utils::on_internal_error(format(
+                "cluster config '{}' is backed by db::config; read it through db::config, not the manager",
+                opt.name));
+    }
+}
+
+}
+
 std::optional<cluster_config_manager::lookup_context> cluster_config_manager::table_lookup_context(table_id table) const {
     auto t = _db.get_tables_metadata().get_table_if_exists(table);
     if (!t) {
@@ -543,6 +642,7 @@ static const cluster_config_registry::option& find_registered_option(std::string
 
 std::optional<bool> cluster_config_manager::resolve_boolean_config_no_default(std::string_view config_name, table_id table) const {
     const auto& opt = find_registered_option(config_name);
+    check_not_db_config(opt);
     auto ctx = table_lookup_context(table);
     if (!ctx) {
         return std::nullopt;
@@ -556,6 +656,7 @@ std::optional<bool> cluster_config_manager::resolve_boolean_config_no_default(st
 
 std::optional<int64_t> cluster_config_manager::resolve_integer_config_no_default(std::string_view config_name, table_id table) const {
     const auto& opt = find_registered_option(config_name);
+    check_not_db_config(opt);
     auto ctx = table_lookup_context(table);
     if (!ctx) {
         return std::nullopt;
@@ -572,18 +673,22 @@ std::optional<int64_t> cluster_config_manager::resolve_integer_config_no_default
 // rejects the option), so resolution yields absence and these return the default, which is
 // the value the node should be using anyway.
 bool cluster_config_manager::resolve_boolean_config(const cluster_config_registry::option& opt, const lookup_context& ctx) const {
+    check_not_db_config(opt);
     return cluster_config_registry::to_boolean(opt, resolve_config(opt.name, ctx));
 }
 
 int64_t cluster_config_manager::resolve_integer_config(const cluster_config_registry::option& opt, const lookup_context& ctx) const {
+    check_not_db_config(opt);
     return cluster_config_registry::to_integer(opt, resolve_config(opt.name, ctx));
 }
 
 double cluster_config_manager::resolve_floating_point_config(const cluster_config_registry::option& opt, const lookup_context& ctx) const {
+    check_not_db_config(opt);
     return cluster_config_registry::to_floating_point(opt, resolve_config(opt.name, ctx));
 }
 
 sstring cluster_config_manager::resolve_text_config(const cluster_config_registry::option& opt, const lookup_context& ctx) const {
+    check_not_db_config(opt);
     return cluster_config_registry::to_text(opt, resolve_config(opt.name, ctx));
 }
 

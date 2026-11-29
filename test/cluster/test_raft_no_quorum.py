@@ -7,6 +7,7 @@ import logging
 
 import pytest
 import asyncio
+from test import DEBUG_MODES
 from test.pylib.internal_types import ServerNum
 from test.pylib.scylla_cluster_manager import ScyllaClusterManager
 from test.pylib.rest_client import inject_error_one_shot, InjectionHandler, read_barrier
@@ -17,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 @pytest.fixture(name="raft_op_timeout")  # avoid the W0621:redefined-outer-name pylint warning
 def fixture_raft_op_timeout(build_mode):
-    return 10000 if build_mode == 'debug' else 1000
+    return 10000 if build_mode in DEBUG_MODES else 1000
 
 
 async def update_group0_raft_op_timeout(server_id: ServerNum, manager: ScyllaClusterManager, timeout: int) -> None:
@@ -35,7 +36,7 @@ async def update_group0_raft_op_timeout(server_id: ServerNum, manager: ScyllaClu
 
 
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
-@pytest.mark.skip_mode(mode='debug', reason='aarch64/debug is unpredictably slow', platform_key='aarch64')
+@pytest.mark.skip_mode(mode=DEBUG_MODES, reason='aarch64/debug is unpredictably slow', platform_key='aarch64')
 async def test_cannot_add_new_node(manager: ScyllaClusterManager, raft_op_timeout: int) -> None:
     # This test makes sure that trying to add a new node fails with timeout
     # if the majority of the cluster is not available.
@@ -81,14 +82,18 @@ async def test_cannot_add_new_node(manager: ScyllaClusterManager, raft_op_timeou
                            for srv in servers[:2]))
 
     logger.info("starting a sixth node with no quorum")
-    await manager.server_add(expected_error="raft operation \\[read_barrier\\] timed out, there is no raft quorum",
+    # Which stage of the group0 operation trips the timeout depends on what else the
+    # handling node has in flight: the read barrier when the operation runs alone, one of
+    # the group0 mutexes when it has to queue behind an operation that cannot commit
+    # without a quorum. All of them report the same reason, which is what this asserts.
+    await manager.server_add(expected_error=r"raft operation \[[^\]]*\] timed out, there is no raft quorum",
                              timeout=60)
 
     logger.info("done")
 
 
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
-@pytest.mark.skip_mode(mode='debug', reason='aarch64/debug is unpredictably slow', platform_key='aarch64')
+@pytest.mark.skip_mode(mode=DEBUG_MODES, reason='aarch64/debug is unpredictably slow', platform_key='aarch64')
 async def test_quorum_lost_during_node_join(manager: ScyllaClusterManager, raft_op_timeout: int) -> None:
     config = {
         'error_injections_at_startup': [
@@ -131,7 +136,7 @@ async def test_quorum_lost_during_node_join(manager: ScyllaClusterManager, raft_
 
 
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
-@pytest.mark.skip_mode(mode='debug', reason='aarch64/debug is unpredictably slow', platform_key='aarch64')
+@pytest.mark.skip_mode(mode=DEBUG_MODES, reason='aarch64/debug is unpredictably slow', platform_key='aarch64')
 async def test_quorum_lost_during_node_join_response_handler(manager: ScyllaClusterManager, raft_op_timeout: int) -> None:
     logger.info("starting a first node (the leader)")
     servers = [await manager.server_add()]
@@ -204,7 +209,7 @@ async def test_quorum_lost_during_node_join_response_handler(manager: ScyllaClus
 
 
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
-@pytest.mark.skip_mode(mode='debug', reason='aarch64/debug is unpredictably slow', platform_key='aarch64')
+@pytest.mark.skip_mode(mode=DEBUG_MODES, reason='aarch64/debug is unpredictably slow', platform_key='aarch64')
 async def test_cannot_run_operations(manager: ScyllaClusterManager, raft_op_timeout: int) -> None:
     logger.info("starting a first node (the leader)")
     servers = [await manager.server_add(config={
@@ -230,22 +235,26 @@ async def test_cannot_run_operations(manager: ScyllaClusterManager, raft_op_time
     # Do it here to prevent unexpected timeouts before quorum loss.
     await update_group0_raft_op_timeout(servers[0].server_id, manager, raft_op_timeout)
 
+    # Which stage of the group0 operation trips the timeout depends on what else the node
+    # has in flight: the read barrier when the operation runs alone, one of the group0
+    # mutexes when it has to queue behind an operation that cannot commit without a
+    # quorum. All of them report the same reason, which is what these assert.
     logger.info("attempting removenode for the second node")
     await manager.remove_node(servers[0].server_id, servers[1].server_id,
-                            expected_error="raft operation [read_barrier] timed out, there is no raft quorum",
+                            expected_error="timed out, there is no raft quorum",
                             timeout=60)
 
     logger.info("attempting decommission_node for the first node")
     await manager.decommission_node(servers[0].server_id,
-                                    expected_error="raft operation [read_barrier] timed out, there is no raft quorum",
+                                    expected_error="timed out, there is no raft quorum",
                                     timeout=60)
 
     logger.info("attempting rebuild_node for the first node")
     await manager.rebuild_node(servers[0].server_id,
-                            expected_error="raft operation [read_barrier] timed out, there is no raft quorum",
+                            expected_error="timed out, there is no raft quorum",
                             timeout=60)
 
-    with pytest.raises(Exception, match="raft operation \\[read_barrier\\] timed out, "
+    with pytest.raises(Exception, match=r"raft operation \[[^\]]*\] timed out, "
                                         "there is no raft quorum, total voters count 3, alive voters count 1"):
         await manager.get_cql().run_async(f'drop table {ks}.test_table', timeout=60)
 
@@ -253,7 +262,7 @@ async def test_cannot_run_operations(manager: ScyllaClusterManager, raft_op_time
 
 
 @pytest.mark.skip_mode(mode='release', reason='dev mode is sufficient for this test')
-@pytest.mark.skip_mode(mode='debug', reason='dev mode is sufficient for this test')
+@pytest.mark.skip_mode(mode=DEBUG_MODES, reason='dev mode is sufficient for this test')
 async def test_can_restart(manager: ScyllaClusterManager, raft_op_timeout: int) -> None:
     """
     Test that restarts work without group 0 quorum. Stop all five nodes and restart them one by one.

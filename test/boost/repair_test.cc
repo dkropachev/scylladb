@@ -28,6 +28,7 @@
 #include "utils/chunked_vector.hh"
 #include "repair/incremental.hh"
 #include "sstables/exceptions.hh"
+#include "db/config.hh"
 
 BOOST_AUTO_TEST_SUITE(repair_test)
 
@@ -157,7 +158,7 @@ SEASTAR_TEST_CASE(test_reader_with_different_strategies) {
     return do_with_cql_env([] (cql_test_env& e) -> future<> {
         random_mutation_generator gen{random_mutation_generator::generate_counters::no, local_shard_only::no};
         co_await e.db().invoke_on_all([gs = global_schema_ptr(gen.schema())](replica::database& db) -> future<> {
-            co_await db.add_column_family_and_make_directory(gs.get(), replica::database::is_new_cf::yes);
+            co_await db.add_column_family_and_make_directory(co_await gs.get(db::no_timeout), replica::database::is_new_cf::yes);
         });
         auto& cf = e.local_db().find_column_family(gen.schema());
         const auto& local_sharder = cf.schema()->get_sharder();
@@ -266,7 +267,7 @@ static future<> run_repair_reader_corruption_test(random_mutation_generator::com
             random_mutation_generator::generate_uncompactable::no, std::nullopt, "ks", "cf", compress};
 
         co_await e.db().invoke_on_all([gs = global_schema_ptr(gen.schema())](replica::database& db) -> future<> {
-            co_await db.add_column_family_and_make_directory(gs.get(), replica::database::is_new_cf::yes);
+            co_await db.add_column_family_and_make_directory(co_await gs.get(db::no_timeout), replica::database::is_new_cf::yes);
         });
 
         auto& cf = e.local_db().find_column_family(gen.schema());
@@ -335,7 +336,6 @@ SEASTAR_TEST_CASE(repair_rows_size_considers_external_memory) {
         auto mf = make_lw_shared<mutation_fragment>(frozen_mf.unfreeze(*s, permit));
         auto dk_ptr = make_lw_shared<const decorated_key_with_hash>(*s, dht::decorate_key(*s, r.get_key()), seed);
         position_in_partition pos(mf->position());
-        repair_sync_boundary boundary{dk_ptr->dk, pos};
         auto fmf_size = frozen_mf.representation().size();
 
         // Test that frozen mutation fragment memory is counted.
@@ -348,7 +348,7 @@ SEASTAR_TEST_CASE(repair_rows_size_considers_external_memory) {
 
         // Test that boundary memory is counted.
         repair_row row_with_boundary{frozen_mf, pos, dk_ptr, std::nullopt, is_dirty_on_master::no, nullptr};
-        BOOST_REQUIRE_EQUAL(row_with_boundary.size(), fmf_size + boundary.pk.external_memory_usage() + boundary.position.external_memory_usage() + sizeof(repair_row));
+        BOOST_REQUIRE_EQUAL(row_with_boundary.size(), fmf_size + dk_ptr->dk.external_memory_usage() + pos.external_memory_usage() + sizeof(repair_row));
     });
 }
 

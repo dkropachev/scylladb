@@ -58,7 +58,8 @@ void shared_tombstone_gc_state::drop_repair_history_for_table(const table_id& id
 // The knows_entire_range is set to true:
 // 1) if the tombstone_gc_mode is not repair, since we have the same value for all the keys in the ranges.
 // 2) if the tombstone_gc_mode is repair, and the range is a sub range of a range in the repair history map.
-tombstone_gc_state::get_gc_before_for_range_result tombstone_gc_state::get_gc_before_for_range(schema_ptr s, const dht::token_range& range, const gc_clock::time_point& query_time) const {
+tombstone_gc_state::get_gc_before_for_range_result tombstone_gc_state::get_gc_before_for_range(schema_ptr s, const dht::token_range& range, const gc_clock::time_point& requested_query_time) const {
+    const auto query_time = effective_query_time(requested_query_time);
     switch (_mode) {
         case mode::no_gc: return get_gc_before_for_range_result{gc_clock::time_point::min(), gc_clock::time_point::min(), true};
         case mode::gc_all: return get_gc_before_for_range_result{gc_clock::time_point::max(), gc_clock::time_point::max(), true};
@@ -157,7 +158,8 @@ gc_clock::time_point tombstone_gc_state::check_min(schema_ptr s, gc_clock::time_
     return t;
 }
 
-gc_clock::time_point tombstone_gc_state::get_gc_before_for_key(schema_ptr s, const dht::decorated_key& dk, const gc_clock::time_point& query_time) const {
+gc_clock::time_point tombstone_gc_state::get_gc_before_for_key(schema_ptr s, const dht::decorated_key& dk, const gc_clock::time_point& requested_query_time) const {
+    const auto query_time = effective_query_time(requested_query_time);
     switch (_mode) {
         case mode::no_gc: return gc_clock::time_point::min();
         case mode::gc_all: return gc_clock::time_point::max();
@@ -291,17 +293,20 @@ future<> shared_tombstone_gc_state::flush_pending_repair_time_update(sharded<rep
         auto shard_maps = make_lw_shared<per_table_history_maps>(shared_gc_state.get_reconcile_history_maps());
         for (auto& x : pending_updates) {
             auto& table = x.first;
-            db::replay_position high_rp;
             auto t = localdb.get_tables_metadata().get_table_if_exists(table);
-            if (t) {
-                high_rp = t->highest_flushed_replay_position();
-            }
             for (auto& update : x.second) {
                 co_await coroutine::maybe_yield();
                 if (update.shard == this_shard_id()) {
-                    if (high_rp.valid()) {
-                        co_await local_sys_ks.save_commitlog_cleanup_record(table, update.range, high_rp);
+                    // The position must cover the repaired range only: the pending
+                    // updates are flushed again whenever the tablet metadata is reloaded,
+                    // and a table-wide position would then move the record of this
+                    // range past its unflushed writes once another range of the table
+                    // flushes on this shard, losing them on commitlog replay.
+                    db::replay_position high_rp;
+                    if (t) {
+                        high_rp = t->highest_flushed_replay_position(update.range);
                     }
+                    co_await local_sys_ks.save_commitlog_cleanup_record(table, update.range, high_rp);
                     do_update_repair_time(*shard_maps, table, update.range, update.time, high_rp);
                     dblog.debug("Flush pending repair time for tombstone gc: table={} range={} repair_time={}",
                             table, update.range, update.time);
@@ -316,17 +321,22 @@ void shared_tombstone_gc_state::update_group0_refresh_time(gc_clock::time_point 
     _group0_gc_time = refresh_time;
 }
 
-tombstone_gc_state_snapshot shared_tombstone_gc_state::snapshot() const noexcept {
-    return tombstone_gc_state_snapshot(shared_tombstone_gc_state(_gc_min_source, _reconcile_history_maps, _group0_gc_time,
-            _rf_one_tables, _built_views));
+shared_tombstone_gc_state shared_tombstone_gc_state::clone() const {
+    return shared_tombstone_gc_state(_gc_min_source, _reconcile_history_maps, _group0_gc_time, _rf_one_tables,
+            _built_views);
 }
 
-tombstone_gc_state_snapshot::tombstone_gc_state_snapshot(shared_tombstone_gc_state&& shared_state)
-    : _shared_state(std::move(shared_state)), _query_time(gc_clock::now())
-{ }
-
-gc_clock::time_point tombstone_gc_state_snapshot::get_gc_before_for_key(schema_ptr s, const dht::decorated_key& dk, bool check_commitlog) const {
-    return tombstone_gc_state(_shared_state, check_commitlog).get_gc_before_for_key(s, dk, _query_time);
+tombstone_gc_state tombstone_gc_state::snapshot(gc_clock::time_point snapshot_time) const {
+    if (_snapshot_time) {
+        return *this;
+    }
+    auto ret = *this;
+    if (_shared_state) {
+        ret._frozen_shared_state = make_lw_shared<const shared_tombstone_gc_state>(_shared_state->clone());
+        ret._shared_state = ret._frozen_shared_state.get();
+    }
+    ret._snapshot_time = snapshot_time;
+    return ret;
 }
 
 static bool is_local_replication_table(const locator::abstract_replication_strategy& rs) {

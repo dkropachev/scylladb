@@ -16,7 +16,6 @@ import shutil
 import signal
 import sys
 import time
-import urllib.parse
 from argparse import BooleanOptionalAction
 from collections import defaultdict
 from contextlib import asynccontextmanager
@@ -33,7 +32,7 @@ import yaml
 from _pytest.junitxml import xml_key
 
 
-from test import ALL_MODES, DEBUG_MODES, TOP_SRC_DIR, HOST_ID, path_to
+from test import ALL_MODES, DEBUG_MODES, TEST_DIR, TOP_SRC_DIR, path_to
 from test.pylib.artifact_registry import ArtifactRegistry as artifacts
 from test.pylib.coverage_utils import coverage_dir
 from test.pylib.ldap_server import start_ldap
@@ -47,7 +46,10 @@ from test.pylib.s3_server_mock import MockS3Server
 from test.pylib.scylla_cluster import ScyllaCluster
 from test.pylib.scylla_server import merge_cmdline_options
 from test.pylib.skip_reason_plugin import skip_marker
-from test.pylib.util import get_modes_to_run, scale_timeout_by_mode, get_xdist_worker_id, LogPrefixAdapter
+from test.pylib.testpy_logs import FAILED_TEST_DIR, PYTEST_TESTS_LOGS_FOLDER, finish_session_log, \
+    save_failed_phase_logs, save_phase_log, setup_session_log
+from test.pylib.util import NO_BUILD_CONFIGURED, build_is_configured, get_modes_to_run, scale_timeout_by_mode, \
+    get_xdist_worker_id, LogPrefixAdapter
 from test.pylib.version_fetch_utils import fetch_and_install_scylla_version
 
 if TYPE_CHECKING:
@@ -55,19 +57,22 @@ if TYPE_CHECKING:
 
     import _pytest.nodes
     import _pytest.scope
+    from _pytest.terminal import TerminalReporter
 
     from test.pylib.scylla_cluster import ClusterFactory
 
 
 TEST_CONFIG_FILENAME = "test_config.yaml"
-PYTEST_LOG_FOLDER = "pytest_log"
-PYTEST_TESTS_LOGS_FOLDER = "pytest_tests_logs"
+
+# Names of the user properties a C++ test case records for the log it wrote.
+# User properties travel with the report, so they reach the terminal summary
+# even when the test ran in an xdist worker.
+CPP_TEST_LOG = "cpp_test_log"
+CPP_TEST_LOG_KEPT = "cpp_test_log_kept"
 
 REPEATING_FILES = pytest.StashKey[set[pathlib.Path]]()
 BUILD_MODE = pytest.StashKey[str]()
 RUN_ID = pytest.StashKey[int]()
-PYTEST_LOG_FILE = pytest.StashKey[str]()
-
 EXIT_MAXFAIL_REACHED = 11
 
 logger = logging.getLogger(__name__)
@@ -117,6 +122,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption('--repeat', action="store", default=1, type=int,
                      help="number of times to repeat test execution")
 
+    parser.addoption('--build', action='store_true', default=False,
+                     help="Build the executables of the selected C++ tests before running them.")
+    parser.addoption('--gdb', action='store_true', default=False,
+                     help="Run the C++ test case under gdb.  Requires that exactly one test case is selected"
+                          " -- note that a test case is collected once per build mode, so --mode is usually"
+                          " needed as well.")
+
     parser.addoption('--exe-path', default=False,
                      dest="exe_path", action="store",
                      help="Path to the executable to run. Not working with `mode`")
@@ -145,52 +157,6 @@ RECYCLED_CLUSTERS_KEY = pytest.StashKey[list[ScyllaCluster]]()
 # IO counter totals, keyed by metric name (SeastarIOMetricName).
 # Picked up by pytest_runtest_protocol to store with the per-test metrics.
 SEASTAR_IO_KEY = pytest.StashKey[dict[str, int]]()
-
-FAILED_TEST_DIR = "failed_test"
-
-
-def make_failed_test_dir(config: pytest.Config, build_mode: str, test_name: str) -> pathlib.Path:
-    """Create and return `<mode>/failed_test/<test>` (uploaded on failure).
-
-    The test name is translated so `[]` don't confuse the artifact upload.
-    """
-    path = (pathlib.Path(config.getoption("--tmpdir")).absolute()
-            / build_mode / FAILED_TEST_DIR
-            / test_name.translate(str.maketrans('[]', '()')))
-    path.mkdir(parents=True, exist_ok=True)
-    return path
-
-
-def record_failed_test_artifacts(config: pytest.Config,
-                                 properties: list[tuple[str, object]],
-                                 failed_test_dir_path: pathlib.Path,
-                                 longreprtext: str,
-                                 when: str) -> None:
-    """Common failed-test bookkeeping: append the phase traceback to
-    stacktrace.txt and record the clickable TEST_LOGS / PYTEST_LOG links.
-
-    Fires once per failed phase, so the traceback is always appended while the
-    links are recorded only once (idempotent).
-    """
-    with open(failed_test_dir_path / "stacktrace.txt", "a") as f:
-        f.write(f"----- {when} -----\n{longreprtext}\n")
-
-    artifacts_dir_url = config.getoption("artifacts_dir_url", None)
-    if artifacts_dir_url is None or any(name == "TEST_LOGS" for name, _ in properties):
-        return
-
-    def _artifact_link(path: pathlib.Path | str) -> str:
-        # URL-encoded so test names with ::/[]/() don't 404; the junit plugin
-        # linkifies http(s) values.
-        posix = pathlib.Path(path).as_posix()
-        return urllib.parse.urljoin(artifacts_dir_url + "/", urllib.parse.quote(posix[posix.find("testlog"):]))
-
-    # TEST_LOGS -> failed_test folder (server logs + traceback);
-    # PYTEST_LOG -> this worker's session log.
-    properties.append(("TEST_LOGS", _artifact_link(failed_test_dir_path) + "/"))
-    if PYTEST_LOG_FILE in config.stash:
-        properties.append(("PYTEST_LOG", _artifact_link(config.stash[PYTEST_LOG_FILE])))
-
 
 def _build_test_mock(item: pytest.Item) -> SimpleNamespace:
     """Build a SimpleNamespace test object for resource gathering from any pytest item.
@@ -416,6 +382,27 @@ async def scylla_cluster(request: pytest.FixtureRequest,
         raise RuntimeError("; ".join(exits))
 
 
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Check that --gdb ended up with the one test case it can debug.
+
+    Here rather than in pytest_collection_modifyitems, where the items are
+    not final yet: -k and -m deselect from that same hook, and the plugin
+    which implements them has no tryfirst, so it may well run after this one.
+    """
+
+    config = session.config
+    if not config.getoption("--gdb"):
+        return
+    if len(session.items) != 1:
+        raise pytest.UsageError(
+            f"--gdb needs exactly one test case to be selected, but {len(session.items)} were."
+            "  Select a single one with `path/to/test.cc::case_name`, and keep in mind that every test"
+            f" case is collected once per build mode, so --mode is needed too (configured: {' '.join(config.build_modes)})."
+        )
+    if session.items[0].get_closest_marker("cpp") is None:
+        raise pytest.UsageError(f"--gdb only works for C++ tests, but {session.items[0].nodeid} is not one.")
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item], config: pytest.Config) -> None:
     run_ids = defaultdict(lambda: count(start=int(config.getoption("--run_id") or 1)))
     for item in items:
@@ -435,7 +422,6 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         return
 
     artifacts.init()
-    artifacts.add_exit_artifact(HostRegistry().cleanup)
 
     # Check if this is an xdist worker
     is_xdist_worker = xdist.is_xdist_worker(request_or_session=session)
@@ -514,6 +500,35 @@ def pytest_runtest_logreport(report):
         node_reporter.__reporter_modified = True
 
 
+def pytest_terminal_summary(terminalreporter: TerminalReporter) -> None:
+    """Point at the log of a C++ test case when it was the only one that ran.
+
+    The log holds the full output of the test executable, of which the report
+    only shows the tail, so it is worth pointing at whenever the user is
+    looking at a single test -- which is also the only time they can tell
+    which test the path belongs to without reading it.
+    """
+
+    reports = [
+        report
+        for reports in terminalreporter.stats.values() for report in reports
+        if isinstance(report, pytest.TestReport) and report.when == "call"
+    ]
+    if len(reports) != 1:
+        return
+    properties = dict(reports[0].user_properties)
+    if (log_path := properties.get(CPP_TEST_LOG)) is None:
+        return
+
+    terminalreporter.write_sep("-", "C++ test log")
+    terminalreporter.write_line(log_path)
+    if not properties.get(CPP_TEST_LOG_KEPT):
+        terminalreporter.write_line(
+            "The log was removed because the test passed."
+            "  Pass --save-log-on-success (-s with test.py) to keep the logs of passing tests.",
+        )
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session: pytest.Session) -> None:
     # After pytest's own pytest_sessionfinish, which runs the fixture
@@ -524,16 +539,7 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
         return
 
     swept = asyncio.run(recycle_leftover_clusters(session))
-
-    # If all tests passed, remove the log file to save space and avoid confusion with logs from failed runs.
-    # We check this at the end of the session to ensure that we have the complete log available for any failed tests.
-    # An interrupted session counts no failures, and a sweep that had to dispose of a cluster is
-    # recorded nowhere else, so the log stays in both cases.
-    if (session.testsfailed == 0 and session.exitstatus == 0 and not swept
-            and not session.config.getoption("--save-log-on-success")):
-        # Use missing_ok=True because the log file is only created on first write,
-        # so it may never have been written if nothing was logged.
-        pathlib.Path(session.config.stash[PYTEST_LOG_FILE]).unlink(missing_ok=True)
+    finish_session_log(session, swept)
 
     asyncio.run(artifacts.cleanup_before_exit())
 
@@ -555,43 +561,11 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
         session.exitstatus = EXIT_MAXFAIL_REACHED
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
     global _pytest_config
     _pytest_config = config
-    log_file_format = config.getini("log_file_format") or config.getini("log_format") or "%(asctime)s %(levelname)s %(name)s> %(message)s"
-    log_file_level = config.getini("log_file_level") or config.getini("log_level") or "INFO"
-
-    pytest_log_dir = pathlib.Path(_pytest_config.getoption("--tmpdir")).absolute() / PYTEST_LOG_FOLDER
-    worker_id = os.environ.get("PYTEST_XDIST_WORKER")
-    # If this is an xdist worker, set up logging to a separate file for this worker. Otherwise, set up logging for the main process.
-    if worker_id is not None:
-        _pytest_config.stash[PYTEST_LOG_FILE] = f"{pytest_log_dir}/pytest_{worker_id}_{HOST_ID}.log"
-    else:
-        # For the main process, we want to clean up old logs before the run, so we create the log directory and remove any existing log files.
-        pytest_log_dir.mkdir(parents=True, exist_ok=True)
-        if not _pytest_config.getoption("--save-log-on-success"):
-            for file in pytest_log_dir.glob("*"):
-                # This will help in case framework tests are executed with test.py event if it's the wrong way to run them.
-                # test_no_bare_skip_markers_in_collection uses a subprocess to run a collection that has lead to race
-                # condition, especially with repeat.
-                file.unlink(missing_ok=True)
-
-        _pytest_config.stash[PYTEST_LOG_FILE] = f"{pytest_log_dir}/pytest_main_{HOST_ID}.log"
-
-    # Explicitly configure the root logger to write exclusively to a file.
-    # logging.basicConfig() is a no-op when the root logger already has handlers
-    # (e.g. added by pytest or any early import), which would leave a StreamHandler
-    # in place and cause all log records — including noisy third-party DEBUG messages
-    # like urllib3.connectionpool or asyncio — to appear on the terminal.
-    root_logger = logging.getLogger()
-    for handler in root_logger.handlers[:]:
-        root_logger.removeHandler(handler)
-        handler.close()
-
-    file_handler = logging.FileHandler(_pytest_config.stash[PYTEST_LOG_FILE])
-    file_handler.setFormatter(logging.Formatter(log_file_format))
-    root_logger.addHandler(file_handler)
-    root_logger.setLevel(log_file_level)
+    setup_session_log(config)
 
     if exe_url := config.getoption("--exe-url"):
         if config.getoption("--exe-path"):
@@ -601,7 +575,34 @@ def pytest_configure(config: pytest.Config) -> None:
     if config.getoption("--exe-path"):
         if config.getoption("--mode"):
             raise RuntimeError("Can't use --mode with --exe-path or --exe-url.")
+        for build_option in ("--build", "--gdb"):
+            if config.getoption(build_option):
+                raise pytest.UsageError(
+                    f"Can't use {build_option} with --exe-path or --exe-url: there is no build to run,"
+                    " and the C++ tests can't be looked up in the custom_exe mode those select.",
+                )
         config.option.modes = ["custom_exe"]
+
+    if config.getoption("--build") and not build_is_configured():
+        raise pytest.UsageError(NO_BUILD_CONFIGURED)
+
+    if config.getoption("--gdb"):
+        if shutil.which("gdb") is None:
+            raise pytest.UsageError("--gdb was requested, but gdb is not installed.")
+        if config.getoption("numprocesses", None):
+            raise pytest.UsageError("Can't use --gdb with xdist: a worker process has no terminal to debug on.")
+        if config.getoption("--repeat") != 1:
+            raise pytest.UsageError("Can't use --gdb with --repeat: only a single test case can be debugged.")
+        # pytest-timeout would pull the rug from under a debugging session,
+        # which is expected to sit at a prompt for as long as it takes.  It
+        # copies both options into its own state in its pytest_configure,
+        # hence the tryfirst above.  A timeout of 0 disables the per-test
+        # timeout, but a session timeout of 0 expires at once: only None
+        # disables it.
+        if hasattr(config.option, "timeout"):
+            config.option.timeout = 0
+        if hasattr(config.option, "session_timeout"):
+            config.option.session_timeout = None
 
     os.environ["TOPOLOGY_RANDOM_FAILURES_TEST_SHUFFLE_SEED"] = os.environ.get("TOPOLOGY_RANDOM_FAILURES_TEST_SHUFFLE_SEED", str(random.randint(0, sys.maxsize)))
     config.build_modes = get_modes_to_run(config)
@@ -712,18 +713,7 @@ def pytest_runtest_makereport(item, call):
     # Store report per phase for use by fixtures and hooks
     item.stash.setdefault(PHASE_REPORT_KEY, {})[report.when] = report
 
-    # Optionally save test failure logs to files
-    if report.failed or item.config.getoption("--save-log-on-success"):
-        log_file = (
-            pathlib.Path(item.config.getoption("--tmpdir")).absolute() /
-            PYTEST_TESTS_LOGS_FOLDER /
-            f"{item._nodeid.replace('::', '-').replace('/', '-')}-{report.when}-{HOST_ID}.log"
-        )
-        with log_file.open("a", encoding="utf-8") as f:
-            f.write(report.longreprtext + "\n")
-            for section in report.sections:
-                f.write(section[0] + "\n")
-                f.write(section[1] + "\n")
+    save_phase_log(item, report)
 
     recycled = item.config.stash.get(RECYCLED_CLUSTERS_KEY, [])
     if report.failed:
@@ -734,21 +724,7 @@ def pytest_runtest_makereport(item, call):
             clusters.append(cluster)
         if clusters:
             try:
-                failed_test_dir_path = make_failed_test_dir(item.config, item.stash[BUILD_MODE], item.name)
-                # For a call-phase failure the manager fixture's teardown
-                # copies the server logs again (and attaches them to allure);
-                # the copy here also covers the phases with no manager to
-                # gather them, e.g. a failure during fixture setup.
-                for server in chain.from_iterable(cluster.servers.values() for cluster in clusters):
-                    if server.log_filename.is_file():
-                        shutil.copyfile(server.log_filename, failed_test_dir_path / server.log_filename.name)
-                record_failed_test_artifacts(
-                    config=item.config,
-                    properties=item.user_properties,
-                    failed_test_dir_path=failed_test_dir_path,
-                    longreprtext=report.longreprtext,
-                    when=report.when,
-                )
+                save_failed_phase_logs(item, report, clusters, item.stash[BUILD_MODE])
             except Exception:
                 logger.warning("Failed to collect logs for failed test %s", item.name, exc_info=True)
 
@@ -777,20 +753,32 @@ class TestSuiteConfig:
 
     @cached_property
     def _run_in_specific_mode(self) -> set[str]:
-        return set(chain.from_iterable(self.cfg.get(f"run_in_{build_mode}", []) for build_mode in ALL_MODES))
+        return set(chain.from_iterable(self.cfg.get(f"run_in_{mode}", []) for mode in [*ALL_MODES, "debug_modes"]))
 
     @cache
     def disabled_tests(self, build_mode: str) -> set[str]:
         result = set(self.cfg.get("disable", []))
         result.update(self.cfg.get(f"skip_in_{build_mode}", []))
+        run_in_this_mode = set(self.cfg.get(f"run_in_{build_mode}", []))
         if build_mode in DEBUG_MODES:
             result.update(self.cfg.get("skip_in_debug_modes", []))
-        run_in_this_mode = set(self.cfg.get(f"run_in_{build_mode}", []))
+            run_in_this_mode.update(self.cfg.get("run_in_debug_modes", []))
         result.update(self._run_in_specific_mode - run_in_this_mode)
         return result
 
     def is_test_disabled(self, build_mode: str, path: pathlib.Path) -> bool:
         return str(path.relative_to(self.path).with_suffix("")) in self.disabled_tests(build_mode=build_mode)
+
+    @classmethod
+    def from_path(cls, path: pathlib.Path) -> TestSuiteConfig | None:
+        """The config of the nearest ancestor directory that has one, up to test/."""
+        for directory in path.parents:
+            config_file = directory / TEST_CONFIG_FILENAME
+            if config_file.is_file():
+                return cls(config_file=config_file)
+            if directory == TEST_DIR:
+                break
+        return None
 
     @classmethod
     def from_pytest_node(cls, node: _pytest.nodes.Node) -> TestSuiteConfig | None:
@@ -811,6 +799,31 @@ class TestSuiteConfig:
                 suite.cfg['extra_scylla_cmdline_options'] = extra_cmd
             node.stash[TEST_SUITE] = suite
         return suite
+
+
+def drop_disabled_tests(args: list[str], modes: list[str]) -> list[str]:
+    """Drop ``file::test`` arguments whose file the suite config disables in
+    every requested mode.
+
+    Such a file collects nothing, which pytest accepts for a plain file
+    argument but reports as "found no collectors" (exit code 4) for a test
+    inside it.
+    """
+    suites: dict[pathlib.Path, TestSuiteConfig | None] = {}
+    kept = []
+    for arg in args:
+        strpath, sep, _ = arg.partition("::")
+        path = pathlib.Path(strpath).absolute()
+        suite = None
+        if sep and path.is_file():
+            if path.parent not in suites:
+                suites[path.parent] = TestSuiteConfig.from_path(path)
+            suite = suites[path.parent]
+        if suite and all(suite.is_test_disabled(build_mode=mode, path=path) for mode in modes):
+            print(f"skipping {arg}: disabled in {', '.join(modes)} mode", file=sys.stderr)
+            continue
+        kept.append(arg)
+    return kept
 
 
 TEST_SUITE = pytest.StashKey[TestSuiteConfig | None]()

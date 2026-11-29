@@ -11,6 +11,7 @@ from cassandra.query import SimpleStatement, ConsistencyLevel
 from cassandra.protocol import InvalidRequest, WriteTimeout
 from cassandra import Unauthorized
 
+from test import DEBUG_MODES
 from test.cluster.lwt.lwt_common import wait_for_tablet_count
 from test.cluster.util import new_test_keyspace, unique_name, reconnect_driver, FeatureConfig
 from test.pylib.scylla_cluster_manager import ScyllaClusterManager
@@ -465,11 +466,11 @@ async def test_lwt_concurrent_base_table_recreation(manager: ScyllaClusterManage
             await lwt_task
 
 
-@pytest.mark.skip_mode(mode='debug', reason='aarch64/debug is unpredictably slow', platform_key='aarch64')
+@pytest.mark.skip_mode(mode=DEBUG_MODES, reason='aarch64/debug is unpredictably slow', platform_key='aarch64')
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
 async def test_lwt_timeout_while_creating_paxos_state_table(manager: ScyllaClusterManager, build_mode,
                                                             storage_config: FeatureConfig):
-    timeout = 10000 if build_mode == 'debug' else 1000
+    timeout = 10000 if build_mode in DEBUG_MODES else 1000
     config = {
         'write_request_timeout_in_ms': timeout,
         'error_injections_at_startup': [
@@ -496,7 +497,11 @@ async def test_lwt_timeout_while_creating_paxos_state_table(manager: ScyllaClust
                              manager.server_stop_gracefully(servers[2].server_id))
 
         logger.info(f"Running an LWT with timeout {timeout}")
-        with pytest.raises(Exception, match="raft operation \\[read_barrier\\] timed out, there is no raft quorum"):
+        # Which stage of the group0 operation trips the timeout depends on what else the
+        # node has in flight: the read barrier when the operation runs alone, the group0
+        # operation mutex when it has to queue behind one that cannot commit. Both report
+        # the same reason, which is what this test is about.
+        with pytest.raises(Exception, match=r"raft operation \[[^\]]*\] timed out, there is no raft quorum"):
             await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES (1, 1) IF NOT EXISTS")
 
         logger.info("Start the second and third nodes")
@@ -652,7 +657,7 @@ async def test_lwt_coordinator_shard(manager: ScyllaClusterManager, storage_conf
         assert "shard 1" in matches[0][0]
 
 
-@pytest.mark.skip_mode(mode='debug', reason='dev is enought: the test checks non-critical functionality')
+@pytest.mark.skip_mode(mode=DEBUG_MODES, reason='dev is enought: the test checks non-critical functionality')
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
 async def test_error_message_for_timeout_due_to_write_uncertainty(manager: ScyllaClusterManager,
                                                                   storage_config: FeatureConfig):
@@ -716,7 +721,7 @@ async def test_error_message_for_timeout_due_to_write_uncertainty(manager: Scyll
             await lwt_task
 
 
-@pytest.mark.skip_mode(mode='debug', reason='dev is enought')
+@pytest.mark.skip_mode(mode=DEBUG_MODES, reason='dev is enought')
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
 async def test_no_uncertainty_for_reads(manager: ScyllaClusterManager, storage_config: FeatureConfig):
     # This test verifies that LWT reads do not produce 'uncertainty' timeouts.
@@ -811,9 +816,6 @@ async def test_lwts_for_special_tables(manager: ScyllaClusterManager, storage_co
 
 
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
-@pytest.mark.skip_storage('s3', 'gs',
-                          reason='a node aborts during shutdown (exit code -6) on object storage, '
-                                 'intermittently on either backend; deeper investigation is needed')
 async def test_lwt_shutdown(manager: ScyllaClusterManager, storage_config: FeatureConfig):
     """
     This is a regression test for #26355:
@@ -894,7 +896,61 @@ async def test_lwt_shutdown(manager: ScyllaClusterManager, storage_config: Featu
         assert row.v == 2
 
 
-@pytest.mark.skip_mode(mode='debug', reason='dev is enough')
+async def stop_during_held_paxos_write(manager: ScyllaClusterManager, storage_config: FeatureConfig,
+                                       injection: str, coordinator_idx: int):
+    """
+    Start a two-node cluster, hold a paxos write to <table>$paxos on s0 with
+    `injection`, stop s0 gracefully and release the write while drain is held
+    after flushing the user tables. On object storage the write must be
+    rejected, or the close-time flush aborts the node (SCYLLADB-4366).
+    """
+    cfg = storage_config.get_cluster_cfg()
+    servers = await manager.servers_add(2, config=cfg, cmdline=['--logger-log-level', 'paxos=trace'], property_file=[
+        {'dc': 'my_dc', 'rack': 'r1'},
+        {'dc': 'my_dc', 'rack': 'r2'}
+    ])
+    s0 = servers[0]
+    (cql, hosts) = await manager.get_ready_cql(servers)
+    keyspace_opts = storage_config.get_keyspace_opts(
+        "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 2} AND tablets = {'initial': 1}")
+    async with new_test_keyspace(manager, keyspace_opts) as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v int)")
+
+        await manager.api.enable_injection(s0.ip_addr, injection, one_shot=False)
+        await cql.run_async(SimpleStatement(f"INSERT INTO {ks}.test (pk, v) VALUES (1, 2) IF NOT EXISTS",
+                                            consistency_level=ConsistencyLevel.ONE),
+                            host=hosts[coordinator_idx])
+        await manager.api.wait_for_injection_enter(s0.ip_addr, injection)
+
+        await manager.api.enable_injection(s0.ip_addr, 'database_drain_after_user_flush', one_shot=False)
+        stop_task = asyncio.create_task(manager.server_stop_gracefully(s0.server_id))
+        await manager.api.wait_for_injection_enter(s0.ip_addr, 'database_drain_after_user_flush')
+        await manager.api.message_injection(s0.ip_addr, injection)
+        await manager.api.message_injection(s0.ip_addr, 'database_drain_after_user_flush')
+        await stop_task
+
+        await manager.server_start(s0.server_id)
+        cql = await reconnect_driver(manager)
+        [h0, _] = await wait_for_cql_and_get_hosts(cql, servers, time.time() + 60)
+        rows = await cql.run_async(SimpleStatement(f"SELECT * FROM {ks}.test WHERE pk = 1",
+                                                   consistency_level=ConsistencyLevel.ONE),
+                                   host=h0)
+        assert [(r.pk, r.v) for r in rows] == [(1, 2)]
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_lwt_shutdown_during_coordinator_prune(manager: ScyllaClusterManager, storage_config: FeatureConfig):
+    """The coordinator's background prune writes locally without a write-response handler."""
+    await stop_during_held_paxos_write(manager, storage_config, 'paxos_state_prune_wait', coordinator_idx=0)
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_lwt_shutdown_during_replica_learn(manager: ScyllaClusterManager, storage_config: FeatureConfig):
+    """A PAXOS_LEARN from a remote coordinator keeps running after stop_transport()."""
+    await stop_during_held_paxos_write(manager, storage_config, 'paxos_state_learn_after_mutate', coordinator_idx=1)
+
+
+@pytest.mark.skip_mode(mode=DEBUG_MODES, reason='dev is enough')
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
 async def test_tablets_merge_waits_for_lwt(manager: ScyllaClusterManager, scale_timeout, storage_config: FeatureConfig):
     """

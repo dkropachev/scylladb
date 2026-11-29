@@ -66,6 +66,8 @@
 #include "replica/database.hh"
 #include "replica/mutation_dump.hh"
 #include "cql3/cql_config.hh"
+#include "db/config.hh"
+#include "locator/abstract_replication_strategy.hh"
 
 
 template<typename T = void>
@@ -498,7 +500,7 @@ select_statement::do_execute(query_processor& qp,
     std::optional<locator::tablet_routing_info_v2> tablet_info_v2 = {};
 
     auto&& table = _schema->table();
-    if (_may_use_token_aware_routing && key_ranges.size() == 1 && query::is_single_partition(key_ranges.front())) {
+    if (may_use_token_aware_routing() && key_ranges.size() == 1 && query::is_single_partition(key_ranges.front())) {
         token = key_ranges[0].start()->value().as_decorated_key().token();
 
         if (state.get_client_state().is_protocol_extension_set(cql_transport::cql_protocol_extension::TABLETS_ROUTING_V2_EXPERIMENTAL)) {
@@ -565,7 +567,7 @@ select_statement::execute_aggregate_or_nonpaged_filtering(std::unique_ptr<servic
     auto builder = cql3::selection::result_set_builder(*_selection, now, &options, *_group_by_cell_indices, limit, per_partition_limit);
     coordinator_result<void> result_void = co_await utils::result_do_until(
             [&p, &builder, limit] {
-                return p->is_exhausted() || (limit < builder.result_set_size());
+                return p->is_exhausted() || (limit <= builder.result_set_size());
             },
             [&p, &builder, page_size, now, timeout] {
                 return p->fetch_page_result(builder, page_size, now, timeout);
@@ -2440,7 +2442,6 @@ std::unique_ptr<prepared_statement> select_statement::prepare(data_dictionary::d
 
     auto partition_key_bind_indices = ctx.get_partition_key_bind_indexes(*schema);
 
-    stmt->_may_use_token_aware_routing = partition_key_bind_indices.size() != 0;
     return make_unique<prepared_statement>(audit_info(), std::move(stmt), ctx, std::move(partition_key_bind_indices), std::move(warnings));
 }
 

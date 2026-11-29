@@ -10,6 +10,7 @@
 #include "topology_state_machine.hh"
 #include "utils/log.hh"
 #include "db/system_keyspace.hh"
+#include "gms/gossiper.hh"
 #include "replica/database.hh"
 #include "locator/tablets.hh"
 #include "topology_mutation.hh"
@@ -213,6 +214,7 @@ static std::unordered_map<global_topology_request, sstring> global_topology_requ
     {global_topology_request::finalize_migration, "finalize_migration"},
     {global_topology_request::quiesce, "quiesce"},
     {global_topology_request::restore_tablets, "restore_tablets"},
+    {global_topology_request::prepare_migration, "prepare_migration"},
 };
 
 global_topology_request global_topology_request_from_string(const sstring& s) {
@@ -254,8 +256,10 @@ storage_mode storage_mode_from_string(const sstring& s) {
     throw std::runtime_error(fmt::format("cannot map name {} to storage_mode", s));
 }
 
-future<> topology_state_machine::await_not_busy() {
+future<> topology_state_machine::await_not_busy(abort_source& as) {
+    const auto wake_up = as.subscribe([this] () noexcept { event.broadcast(); });
     while (_topology.is_busy()) {
+        as.check();
         co_await event.wait();
     }
 }
@@ -276,11 +280,13 @@ validate_removing_node(replica::database& db, locator::host_id host_id) {
 }
 
 future<sstring> topology_state_machine::wait_for_request_completion(db::system_keyspace& sys_ks,
-        raft_group0_client& group0_client, abort_source& as, utils::UUID id, bool require_entry) {
+        raft_group0_client& group0_client, abort_source& as, utils::UUID id, bool require_entry,
+        std::optional<lowres_clock::time_point> deadline) {
     if (this_shard_id() != 0) {
         on_internal_error(tsmlogger, "wait_for_request_completion() must run on shard 0");
     }
     tsmlogger.debug("Start waiting for topology request completion (request id {})", id);
+    const auto wake_up = as.subscribe([this] () noexcept { event.broadcast(); });
     while (true) {
         auto c = reload_count;
         auto [done, error] = co_await sys_ks.get_topology_request_state(id, require_entry);
@@ -296,10 +302,23 @@ future<sstring> topology_state_machine::wait_for_request_completion(db::system_k
             tsmlogger.debug("Request with id {} is completed with status: {}", id, error.empty() ? sstring("success") : error);
             co_return error;
         }
+        as.check();
+        // Checked after reading the state, so that a request done by the deadline is reported as done.
+        if (deadline && lowres_clock::now() >= *deadline) {
+            throw seastar::timed_out_error{};
+        }
         if (c == reload_count) {
             // wait only if the state was not reloaded while we were preempted
             tsmlogger.debug("Waiting for a topology event while waiting for topology request completion (request id {})", id);
-            co_await event.when();
+            if (deadline) {
+                try {
+                    co_await event.when(*deadline);
+                } catch (const seastar::condition_variable_timed_out&) {
+                    // Read the state once more before giving up.
+                }
+            } else {
+                co_await event.when();
+            }
         }
     }
 

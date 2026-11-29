@@ -13,7 +13,9 @@ keyspaces, and they appear in ``DESCRIBE`` output.
 
 The options and scopes currently available through CQL are listed in
 :ref:`Available options <cql-cluster-config-options>` at the end of this page. They are a
-separate set from the ``scylla.yaml`` parameters; more options will be added over time.
+separate set from the ``scylla.yaml`` parameters, except for a few ``scylla.yaml`` parameters that
+can also be set through CQL; see :ref:`Options also set in scylla.yaml <cql-cluster-config-yaml-options>`.
+More options will be added over time.
 
 .. note::
 
@@ -34,8 +36,10 @@ value set at a broader one:
 * ``NODE`` overrides ``RACK``, which overrides ``DATACENTER``, which overrides ``CLUSTER``.
 
 Each option supports a fixed set of scopes. Options that describe a table (such as
-``auto_repair_enabled``) can be set at ``TABLE``, ``KEYSPACE`` and ``CLUSTER`` scope. No option
-currently supports the ``DATACENTER``, ``RACK`` or ``NODE`` scopes.
+``auto_repair_enabled``) can be set at ``TABLE``, ``KEYSPACE`` and ``CLUSTER`` scope. Options that
+describe the cluster as a whole (such as ``repair_hints_batchlog_flush_discard_unreplayed_hints``)
+can be set at ``CLUSTER`` scope only. No option currently supports the ``DATACENTER``, ``RACK`` or
+``NODE`` scopes.
 
 Each scope stores only the values that were explicitly set there. The *effective* value of an
 option for a table is the value stored at the narrowest scope that has one: the table's own value
@@ -88,9 +92,12 @@ The statements for the node-oriented scopes exist for options that will support 
 The datacenter, rack, or node named in the statement must exist in the cluster.
 
 Values are validated against the option's type before anything is stored: a boolean option accepts
-``true`` and ``false`` (in any letter case), an integer option accepts a signed 64-bit integer, and
-so on, and a text option accepts at most 4096 bytes. An unknown option name, an option used at a
-scope it does not support, or a value of the wrong type is rejected and nothing changes.
+``true`` and ``false`` (in any letter case), an integer option accepts a signed 64-bit integer
+within the option's range, and so on, and a text option accepts at most 4096 bytes. An option may
+introduce further restrictions (see ``auto_scrub_period_seconds`` in
+:ref:`Available options <cql-cluster-config-options>`). An unknown
+option name, an option used at a scope it does not support, or a value of the wrong type is
+rejected and nothing changes.
 
 Removing an option
 ------------------
@@ -140,9 +147,31 @@ Removing the leading ``--`` marker and running the statement pins the inherited 
 scope as an explicit setting. An option that no scope stores is not shown at all.
 
 ``DESCRIBE SCHEMA`` lists the cluster-scope values first, before any keyspace, as
-``ALTER CLUSTER WITH ...`` statements, so a schema dump carries them. Under
-``DESCRIBE SCHEMA WITH INTERNALS`` the trailing comments are omitted and only stored values are
-emitted, which is the form used for backup and restore. See :doc:`DESCRIBE SCHEMA </cql/describe-schema>`.
+``ALTER CLUSTER WITH ...`` statements, so a schema dump carries them.
+
+``DESCRIBE SCHEMA WITH INTERNALS`` is the form used for backup and restore. It emits only stored
+values, without comments, and not as properties of the ``CREATE`` statements: the values stored
+at each scope are a separate row, of type ``cluster_config``, ``keyspace_config`` or ``table_config``,
+holding one ``ALTER`` statement per option, one per line. The ``name`` of the row is ``cluster``, the
+keyspace, or the table (whose keyspace is in ``keyspace_name``). These rows follow all keyspaces,
+with the cluster row first:
+
+.. code-block:: none
+
+    keyspace_name | type            | name    | create_statement
+   ---------------+-----------------+---------+--------------------------------------------------
+    ks            | keyspace        | ks      | CREATE KEYSPACE ks WITH replication = ...;
+    ks            | table           | t       | CREATE TABLE ks.t (...) WITH ...;
+    null          | cluster_config  | cluster | ALTER CLUSTER WITH auto_repair_enabled = true;
+    ks            | keyspace_config | ks      | ALTER KEYSPACE ks WITH auto_repair_enabled = false;
+    ks            | table_config    | t       | ALTER TABLE ks.t WITH auto_repair_enabled = true;
+
+``DESCRIBE KEYSPACE ... WITH INTERNALS`` and ``DESCRIBE TABLE ... WITH INTERNALS`` also emit only
+stored values, without comments, but as properties of the ``CREATE`` statements.
+
+This lets a restore tool restore the configuration separately from the schema, for example only
+after the data is restored, without parsing CQL. The rows hold every stored value, including options
+the target cluster may not support; replaying such a statement fails instead of losing the value silently. See :doc:`DESCRIBE SCHEMA </cql/describe-schema>`.
 
 .. _cql-cluster-config-options:
 
@@ -172,3 +201,52 @@ Available options
        automatic repair. Default: ``86400``. Until the deprecated
        ``auto_repair_threshold_default_in_seconds`` option is removed, a node that sets it in
        ``scylla.yaml`` uses that value when no scope sets this option.
+   * - ``repair_hints_batchlog_flush_discard_unreplayed_hints``
+     - boolean
+     - ``CLUSTER``
+     - A repair of a table with ``tombstone_gc`` in ``repair`` mode waits for the hints written
+       before it to be sent, and records no repair time if that times out. With this option on,
+       such a timeout discards those hints, so that the next repair does not wait for them again.
+       This drops every regular hint on the node, for all tables and destinations; a write
+       acknowledged at consistency level ``ANY`` that only hints hold is lost. Hints for
+       materialized views are never discarded. Default: ``true``, in effect once every node knows
+       the option.
+   * - ``auto_scrub_period_seconds``
+     - integer
+     - ``CLUSTER``, ``KEYSPACE``, ``TABLE``
+     - Schedule every sstable written or validated more than this many seconds ago for scrub.
+       Accepts ``0`` or ``3600`` to ``4294967295``. Default: ``0``. ``0`` disables automatic scrub
+       at that scope even if a broader scope enabled it, whereas ``NULL`` removes the value and
+       falls back to the broader scope. See
+       :doc:`Automatic Scrub </operating-scylla/procedures/maintenance/automatic-scrub>`.
+
+.. _cql-cluster-config-yaml-options:
+
+Options also set in scylla.yaml
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The following options are also ``scylla.yaml`` parameters. A value set through CQL overrides the
+node's own value on every node it applies to:
+
+* While the value is stored, it is the option's effective value on the node, and ``system.config``
+  shows it with the source ``cluster_config``.
+* Writing the option through the REST API or ``UPDATE system.config`` is rejected, and a
+  ``scylla.yaml`` reload does not change it.
+* Removing the value with ``= NULL`` returns the node to the value it had when the option was
+  first set through CQL. A ``scylla.yaml`` change made while the value was stored is not applied
+  until the next ``scylla.yaml`` reload or restart.
+
+.. list-table::
+   :widths: 25 10 25 40
+   :header-rows: 1
+
+   * - Option
+     - Type
+     - Scopes
+     - Description
+   * - ``tablets_per_shard_goal``
+     - integer
+     - ``CLUSTER``
+     - The goal for the maximum number of tablet replicas per shard that the tablet load balancer
+       tries to keep; see :doc:`Tablets </architecture/tablets>`. Range: 1 to 4294967295. Without
+       a stored value, each node uses its ``scylla.yaml`` value (default ``100``).

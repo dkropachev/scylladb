@@ -44,6 +44,11 @@ using namespace cql_transport::messages;
 
 logging::logger log("query_processor");
 logging::logger prep_cache_log("prepared_statements_cache");
+
+seastar::future<seastar::shared_ptr<cql_transport::messages::result_message>>
+cql_statement::execute_without_checking_exception_message(query_processor& qp, service::query_state& state, const query_options& options, std::optional<service::group0_guard> guard) const {
+    return execute(qp, state, options, std::move(guard));
+}
 logging::logger authorized_prepared_statements_cache_log("authorized_prepared_statements_cache");
 
 const sstring query_processor::CQL_VERSION = "3.3.1";
@@ -606,7 +611,8 @@ future<::shared_ptr<cql_transport::messages::result_message>> query_processor::e
     size_t retries = remote_.get().mm.get_concurrent_ddl_retries();
     while (true)  {
         try {
-            auto guard = co_await remote_.get().mm.start_group0_operation();
+            auto guard = co_await remote_.get().mm.start_group0_operation(std::nullopt,
+                    query_state.get_client_state().get_abort_source_ptr());
             co_return co_await fn(query_state, statement, options, std::move(guard));
         } catch (const service::group0_concurrent_modification& ex) {
             log.warn("Failed to execute statement \"{}\" due to guard conflict.{}.",
@@ -649,7 +655,8 @@ future<::shared_ptr<result_message>>
 query_processor::execute_direct_without_checking_exception_message(utils::chunked_string_view query_string, service::query_state& query_state, dialect d, query_options& options) {
     log.trace("execute_direct: \"{}\"", query_string);
     tracing::trace(query_state.get_trace_state(), "Parsing a statement");
-    auto p = get_statement(query_string, query_state.get_client_state(), d, pinned_plan_from_paging_state(options.get_paging_state()));
+    auto p = get_statement(query_string, query_state.get_client_state(), d, prepared_for_driver::no,
+            pinned_plan_from_paging_state(options.get_paging_state()));
     return execute_direct_statement_without_checking_exception_message(std::move(p), query_state, options);
 }
 
@@ -765,7 +772,7 @@ query_processor::prepare(utils::chunked_string query_string, const service::clie
     try {
         auto key = compute_id(query_string, client_state.get_raw_keyspace(), d);
         auto prep_entry = co_await _prepared_cache.get_pinned(key, [this, &query_string, &client_state, d] {
-                auto prepared = get_statement(query_string, client_state, d);
+                auto prepared = get_statement(query_string, client_state, d, prepared_for_driver::yes);
                 prepared->calculate_metadata_id();
                 auto bound_terms = prepared->statement->get_bound_terms();
                 if (bound_terms > std::numeric_limits<uint16_t>::max()) {
@@ -808,7 +815,7 @@ prepared_cache_key_type query_processor::compute_id(
 }
 
 std::unique_ptr<prepared_statement>
-query_processor::get_statement(utils::chunked_string_view query, const service::client_state& client_state, dialect d, std::optional<service::pager::query_plan> pinned_plan, std::optional<std::string_view> forced_keyspace) {
+query_processor::get_statement(utils::chunked_string_view query, const service::client_state& client_state, dialect d, prepared_for_driver for_driver, std::optional<service::pager::query_plan> pinned_plan, std::optional<std::string_view> forced_keyspace) {
     // Measuring allocation cost requires that no yield points exist
     // between bytes_before and bytes_after. It needs fixing if this
     // function is ever futurized.
@@ -831,6 +838,8 @@ query_processor::get_statement(utils::chunked_string_view query, const service::
     }
     ++_stats.prepare_invocations;
     auto p = statement->prepare(_db, _cql_stats, _cql_config);
+    // The driver gets the partition key bind indices in the PREPARED metadata.
+    p->statement->_may_use_token_aware_routing = for_driver && !p->partition_key_bind_indices.empty();
     p->statement->raw_cql_statement = utils::chunked_string(query);
     auto audit_info = p->statement->get_audit_info();
     if (audit_info) {
@@ -1228,7 +1237,8 @@ query_processor::execute_schema_statement(const statements::schema_altering_stat
     co_return result;
 }
 
-future<> query_processor::announce_schema_statement(const statements::schema_altering_statement& stmt, service::group0_batch& mc) {
+future<> query_processor::announce_schema_statement(const statements::schema_altering_statement& stmt, service::group0_batch& mc,
+        abort_source* as) {
     auto description = format("CQL DDL statement: \"{}\"", stmt.raw_cql_statement.linearize());
     auto [remote_, holder] = remote();
     auto [m, guard] = co_await std::move(mc).extract();
@@ -1238,17 +1248,19 @@ future<> query_processor::announce_schema_statement(const statements::schema_alt
     auto alter_ks_stmt_ptr = dynamic_cast<const statements::alter_keyspace_statement*>(&stmt);
     if (alter_ks_stmt_ptr && alter_ks_stmt_ptr->changes_tablets(*this)) {
         auto request_id = guard.new_group0_state_id();
-        co_await remote_.get().mm.announce<service::topology_change>(std::move(m), std::move(guard), description);
+        co_await remote_.get().mm.announce<service::topology_change>(std::move(m), std::move(guard), description, std::nullopt, as);
         // TODO: eliminate timeout from alter ks statement on the cqlsh/driver side
-        auto error = co_await remote_.get().ss.wait_for_topology_request_completion(request_id);
-        co_await remote_.get().ss.wait_for_topology_not_busy();
+        auto error = co_await remote_.get().ss.wait_for_topology_request_completion(request_id, true, std::nullopt, as);
         if (!error.empty()) {
+            // The request failed. Any tablet work it may have left running is not waited on
+            // here; a following topology request simply queues behind it.
             log.error("CQL statement \"{}\" with topology request_id \"{}\" failed with error: \"{}\"", stmt.raw_cql_statement.linearize(), request_id, error);
             throw exceptions::request_execution_exception(exceptions::exception_code::INVALID, error);
         }
+        co_await remote_.get().ss.wait_for_topology_not_busy(as);
         co_return;
     }
-    co_await remote_.get().mm.announce(std::move(m), std::move(guard), description);
+    co_await remote_.get().mm.announce(std::move(m), std::move(guard), description, std::nullopt, as);
 }
 
 future<> query_processor::wait_for_table_raft_groups_on_all_hosts(table_id table, lowres_clock::time_point timeout) {

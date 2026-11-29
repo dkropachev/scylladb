@@ -25,6 +25,7 @@
 #include "db/cluster_config_manager.hh"
 #include "db/cluster_config_registry.hh"
 #include "db/config.hh"
+#include "cql3/query_processor.hh"
 #include "exceptions/exceptions.hh"
 #include "replica/database.hh"
 #include "test/lib/cql_test_env.hh"
@@ -203,6 +204,39 @@ auto inject_text_test_option(cql_test_env& e) {
     });
 }
 
+}
+
+// An integer option may declare a valid_range: values outside it are rejected before anything
+// is stored, at every scope, while the bounds themselves are accepted.
+SEASTAR_TEST_CASE(test_cluster_config_registry_rejects_integer_value_out_of_range) {
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        db::cluster_config_registry::add_test_only_option_on_all_shards(e.get_feature_service(), db::cluster_config_registry::option{
+            .name = "test_ranged_option",
+            .scopes = db::cluster_config_registry::scope_set::of<db::cluster_config_registry::scope::cluster>(),
+            .default_value = int64_t(0),
+            .valid_range = db::cluster_config_registry::integer_range{.min = 0, .max = 100},
+        }).get();
+        auto clear_test_options = seastar::defer([] noexcept {
+            db::cluster_config_registry::clear_test_only_options_on_all_shards().get();
+        });
+
+        const auto* opt = db::cluster_config_registry::find("test_ranged_option");
+        BOOST_REQUIRE(opt != nullptr);
+        BOOST_REQUIRE(!db::cluster_config_registry::validate_value(*opt, "0"));
+        BOOST_REQUIRE(!db::cluster_config_registry::validate_value(*opt, "100"));
+        BOOST_REQUIRE(db::cluster_config_registry::validate_value(*opt, "-1"));
+        BOOST_REQUIRE(db::cluster_config_registry::validate_value(*opt, "101"));
+        // A value that does not parse is still reported as such, not as out of range.
+        BOOST_REQUIRE(db::cluster_config_registry::validate_value(*opt, "abc"));
+
+        BOOST_REQUIRE_NO_THROW(e.execute_cql("ALTER CLUSTER WITH test_ranged_option = 100").get());
+        BOOST_REQUIRE_THROW(
+            e.execute_cql("ALTER CLUSTER WITH test_ranged_option = -1").get(),
+            exceptions::invalid_request_exception);
+        BOOST_REQUIRE_THROW(
+            e.execute_cql("ALTER CLUSTER WITH test_ranged_option = 101").get(),
+            exceptions::invalid_request_exception);
+    });
 }
 
 // DESCRIBE echoes every effective value back both as a property right-hand side and inside
@@ -947,6 +981,375 @@ SEASTAR_TEST_CASE(test_callback_unregistered_during_invocation_is_swept_safely) 
         mgr.local().refresh().get();
         BOOST_REQUIRE_GE(a_invocations, 1u);
         BOOST_REQUIRE_EQUAL(b_invocations, 0u);
+    });
+}
+
+
+// A db::config-backed option (registry option_kind::db_config): an override is applied to
+// db::config on every shard with source ClusterConfig, a node-local API write is rejected
+// and a yaml reload is a no-op while it is in effect, a stored value outside the option's
+// rules is ignored, and removing the override restores the pre-cluster value and source.
+// tablets_per_shard_goal is consumed on the group0 leader for the whole cluster, so it is
+// registered at the CLUSTER scope only and the node-oriented forms are rejected.
+SEASTAR_TEST_CASE(test_db_config_backed_option_applies_to_db_config_and_restores_baseline) {
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        using config_source = utils::config_file::config_source;
+        auto& entry = e.db_config().tablets_per_shard_goal;
+        auto& mgr = e.cluster_config_manager();
+        const auto& topo = e.shared_token_metadata().local().get()->get_topology();
+        const sstring dc = topo.get_datacenter();
+        const sstring rack = topo.get_rack();
+        const auto node_uuid = topo.my_host_id().uuid();
+
+        auto value_on_every_shard = [&] (unsigned expected) {
+            for (unsigned shard = 0; shard < smp::count; ++shard) {
+                BOOST_REQUIRE_EQUAL(smp::submit_to(shard, [&] { return entry(); }).get(), expected);
+            }
+        };
+
+        // A distinguishable baseline, as if it came from scylla.yaml.
+        smp::invoke_on_all([&] { entry.restore(50, config_source::SettingsFile); }).get();
+
+        e.execute_cql("ALTER CLUSTER WITH tablets_per_shard_goal = 200").get();
+        mgr.local().refresh().get();
+        value_on_every_shard(200);
+        BOOST_REQUIRE(entry.source() == config_source::ClusterConfig);
+
+        // A node-local write (the REST API or UPDATE system.config) is refused while the override owns the value.
+        BOOST_REQUIRE_THROW(entry(7, config_source::API), std::invalid_argument);
+        value_on_every_shard(200);
+
+        // Only the CLUSTER scope is registered for this option.
+        for (auto stmt : {
+                seastar::format("ALTER DATACENTER \"{}\" WITH tablets_per_shard_goal = 300", dc),
+                seastar::format("ALTER RACK \"{}\" \"{}\" WITH tablets_per_shard_goal = 300", dc, rack),
+                seastar::format("ALTER NODE {} WITH tablets_per_shard_goal = 300", node_uuid)}) {
+            BOOST_REQUIRE_THROW(e.execute_cql(stmt).get(), exceptions::invalid_request_exception);
+        }
+
+        // The registry range matches the unsigned entry and excludes 0, so an accepted value always applies.
+        for (auto bad : {"0", "-1", "4294967296", "'fast'"}) {
+            BOOST_REQUIRE_THROW(e.execute_cql(seastar::format("ALTER CLUSTER WITH tablets_per_shard_goal = {}", bad)).get(),
+                    exceptions::invalid_request_exception);
+        }
+        value_on_every_shard(200);
+
+        // A later override does not re-capture the baseline.
+        e.execute_cql("ALTER CLUSTER WITH tablets_per_shard_goal = 300").get();
+        mgr.local().refresh().get();
+        value_on_every_shard(300);
+
+        // A stored value this node does not accept, as written by a binary with other rules
+        // during an upgrade, is ignored and the current override stays in effect.
+        for (auto bad : {"0", "4294967296", "fast"}) {
+            e.local_qp().execute_internal(seastar::format("UPDATE system_schema.scylla_clusters SET configs['tablets_per_shard_goal'] = '{}' "
+                    "WHERE cluster_name = 'cluster'", bad), cql3::query_processor::cache_internal::no).get();
+            mgr.local().refresh().get();
+            value_on_every_shard(300);
+            BOOST_REQUIRE(entry.source() == config_source::ClusterConfig);
+        }
+
+        // A yaml reload leaves an overridden entry alone and does not refresh the baseline:
+        // `= null` below restores 50, not 60.
+        e.db_config().read_from_yaml("tablets_per_shard_goal: 60\n",
+                [] (const sstring& opt, const sstring& msg, std::optional<utils::config_file::value_status>) {
+                    BOOST_FAIL(seastar::format("{}: {}", opt, msg));
+                });
+        value_on_every_shard(300);
+        BOOST_REQUIRE(entry.source() == config_source::ClusterConfig);
+
+        e.execute_cql("ALTER CLUSTER WITH tablets_per_shard_goal = null").get();
+        mgr.local().refresh().get();
+        value_on_every_shard(50);
+        BOOST_REQUIRE(entry.source() == config_source::SettingsFile);
+
+        // The node-local write works again once the override is gone.
+        entry(7, config_source::API);
+        BOOST_REQUIRE_EQUAL(entry(), 7u);
+    });
+}
+
+// A callback registered after the manager is ready gets its initial delivery without a
+// further config write or an explicit refresh: the registration requests the pass itself.
+SEASTAR_TEST_CASE(test_callback_registered_after_ready_gets_initial_delivery) {
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        e.execute_cql("CREATE KEYSPACE ks_late WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}").get();
+        e.execute_cql("CREATE TABLE ks_late.t1 (pk int PRIMARY KEY)").get();
+        e.execute_cql("ALTER TABLE ks_late.t1 WITH auto_repair_enabled = true").get();
+
+        auto& mgr = e.cluster_config_manager();
+        // Settle the pass the write triggered, so the delivery below can only come from the
+        // pass the registration requests.
+        mgr.local().refresh().get();
+        BOOST_REQUIRE(mgr.local().is_ready());
+
+        auto rec = std::make_shared<callback_recorder>();
+        auto registration = mgr.local().register_config_callback(
+            "auto_repair_enabled",
+            [rec] (const db::cluster_config_manager::lookup_context& ctx, std::optional<sstring> value) {
+                if (value) {
+                    rec->applies.emplace_back(ctx.keyspace_name.value_or(""), ctx.table_name.value_or(""), *value);
+                }
+                return make_ready_future<>();
+            });
+
+        REQUIRE_EVENTUALLY_EQUAL(std::function<sstring()>([&] {
+            return rec->last_apply("ks_late", "t1").value_or("");
+        }), sstring("true"));
+    });
+}
+
+// Same as above for a registration on a shard other than 0, which has to ask shard 0 for
+// the pass. The callback is registered and invoked on the last shard only.
+SEASTAR_TEST_CASE(test_callback_registered_after_ready_on_other_shard_gets_initial_delivery) {
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        e.execute_cql("CREATE KEYSPACE ks_late_shard WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}").get();
+        e.execute_cql("CREATE TABLE ks_late_shard.t1 (pk int PRIMARY KEY)").get();
+        e.execute_cql("ALTER TABLE ks_late_shard.t1 WITH auto_repair_enabled = true").get();
+
+        auto& mgr = e.cluster_config_manager();
+        mgr.local().refresh().get();
+
+        const unsigned shard = this_smp_shard_count() - 1;
+
+        sharded<unsigned> applies;
+        applies.start(0u).get();
+        auto stop_applies = seastar::defer([&applies] noexcept {
+            applies.stop().get();
+        });
+        sharded<std::optional<db::cluster_config_manager::config_callback_registration>> registrations;
+        registrations.start(std::nullopt).get();
+        auto stop_registrations = seastar::defer([&registrations] noexcept {
+            registrations.stop().get();
+        });
+
+        mgr.invoke_on(shard, [&applies, &registrations] (db::cluster_config_manager& manager) {
+            registrations.local() = manager.register_config_callback(
+                "auto_repair_enabled",
+                [&applies] (const db::cluster_config_manager::lookup_context& ctx, std::optional<sstring> value) {
+                    if (ctx.keyspace_name == "ks_late_shard" && ctx.table_name == "t1" && value && *value == "true") {
+                        applies.local()++;
+                    }
+                    return make_ready_future<>();
+                });
+        }).get();
+
+        REQUIRE_EVENTUALLY_EQUAL(std::function<bool()>([&] {
+            return applies.invoke_on(shard, [] (unsigned& c) { return c; }).get() >= 1u;
+        }), true);
+    });
+}
+
+// A callback registered from inside another callback, while a pass is running on this
+// shard, gets its initial delivery from that same pass.
+SEASTAR_TEST_CASE(test_callback_registered_during_pass_gets_initial_delivery) {
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        e.execute_cql("CREATE KEYSPACE ks_mid WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}").get();
+        e.execute_cql("CREATE TABLE ks_mid.t1 (pk int PRIMARY KEY)").get();
+        e.execute_cql("ALTER TABLE ks_mid.t1 WITH auto_repair_enabled = true").get();
+
+        auto& mgr = e.cluster_config_manager();
+
+        auto b_registration = std::make_shared<std::optional<db::cluster_config_manager::config_callback_registration>>();
+        auto b_values = std::make_shared<std::vector<std::optional<sstring>>>();
+
+        // A's initial delivery comes from the pass its own registration requests; A registers
+        // B from inside that pass.
+        auto a_registration = mgr.local().register_config_callback(
+            "auto_repair_enabled",
+            [&mgr, b_registration, b_values] (const db::cluster_config_manager::lookup_context& ctx, std::optional<sstring>) {
+                if (ctx.keyspace_name == "ks_mid" && ctx.table_name == "t1" && !*b_registration) {
+                    *b_registration = mgr.local().register_config_callback(
+                        "auto_repair_enabled",
+                        [b_values] (const db::cluster_config_manager::lookup_context& ctx, std::optional<sstring> value) {
+                            if (ctx.keyspace_name == "ks_mid" && ctx.table_name == "t1") {
+                                b_values->push_back(std::move(value));
+                            }
+                            return make_ready_future<>();
+                        });
+                }
+                return make_ready_future<>();
+            });
+
+        // No config write or explicit refresh follows, so B's delivery can only come from the
+        // pass that registered it.
+        REQUIRE_EVENTUALLY_EQUAL(std::function<bool()>([&] { return b_registration->has_value(); }), true);
+        REQUIRE_EVENTUALLY_EQUAL(std::function<sstring()>([&] {
+            return b_values->empty() ? sstring("") : b_values->back().value_or("");
+        }), sstring("true"));
+    });
+}
+
+// A callback closure can own another callback's registration. Unregistering the owner
+// destroys the owned registration from inside the sweep that removes the owner, which
+// must leave the manager consistent: the owned callback is removed too, and a later
+// registration still gets its delivery.
+SEASTAR_TEST_CASE(test_callback_owning_another_registration_is_swept_safely) {
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        e.execute_cql("CREATE KEYSPACE ks_own WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}").get();
+        e.execute_cql("CREATE TABLE ks_own.t1 (pk int PRIMARY KEY)").get();
+        e.execute_cql("ALTER TABLE ks_own.t1 WITH auto_repair_enabled = true").get();
+
+        auto& mgr = e.cluster_config_manager();
+        auto noop = [] (const db::cluster_config_manager::lookup_context&, std::optional<sstring>) {
+            return make_ready_future<>();
+        };
+
+        auto b_token = std::make_shared<int>(0);
+        auto b_registration = std::make_shared<db::cluster_config_manager::config_callback_registration>(
+            mgr.local().register_config_callback("auto_repair_enabled", [b_token, noop] (const auto& ctx, auto value) {
+                return noop(ctx, std::move(value));
+            }));
+        auto a_registration = mgr.local().register_config_callback("auto_repair_enabled",
+            [b_registration = std::exchange(b_registration, nullptr), noop] (const auto& ctx, auto value) {
+                return noop(ctx, std::move(value));
+            });
+        // No pass is running after refresh() returns, so the unregistration below sweeps at once.
+        mgr.local().refresh().get();
+        a_registration.unregister();
+        BOOST_REQUIRE_EQUAL(b_token.use_count(), 1);
+
+        std::optional<sstring> c_value;
+        auto c_registration = mgr.local().register_config_callback("auto_repair_enabled",
+            [&c_value] (const db::cluster_config_manager::lookup_context& ctx, std::optional<sstring> value) {
+                if (ctx.keyspace_name == "ks_own" && ctx.table_name == "t1") {
+                    c_value = std::move(value);
+                }
+                return make_ready_future<>();
+            });
+        mgr.local().refresh().get();
+        BOOST_REQUIRE(c_value);
+        BOOST_REQUIRE_EQUAL(*c_value, "true");
+    });
+}
+
+// A callback whose closure owns its own registration and another one stays registered
+// until the manager stops. stop() destroys it, and the owned registrations unregister
+// from their destructors.
+SEASTAR_TEST_CASE(test_callback_owning_registrations_is_destroyed_on_stop) {
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        auto& mgr = e.cluster_config_manager();
+        auto noop = [] (const db::cluster_config_manager::lookup_context&, std::optional<sstring>) {
+            return make_ready_future<>();
+        };
+
+        auto owned = std::make_shared<std::vector<db::cluster_config_manager::config_callback_registration>>();
+        owned->push_back(mgr.local().register_config_callback("auto_repair_enabled", noop));
+        owned->push_back(mgr.local().register_config_callback("auto_repair_enabled",
+            [owned, noop] (const auto& ctx, auto value) {
+                return noop(ctx, std::move(value));
+            }));
+        mgr.local().refresh().get();
+    });
+}
+
+namespace {
+
+// A callback for ks.t1 that reports when it is entered and then waits to be released.
+struct blocking_callback {
+    promise<> entered;
+    promise<> release;
+    unsigned calls = 0;
+    bool returned = false;
+
+    db::cluster_config_manager::config_callback_function make(sstring ks) {
+        return [this, ks = std::move(ks)] (const db::cluster_config_manager::lookup_context& ctx, std::optional<sstring>) -> future<> {
+            if (ctx.keyspace_name != ks || ctx.table_name != "t1") {
+                return make_ready_future<>();
+            }
+            ++calls;
+            entered.set_value();
+            return release.get_future().then([this] {
+                returned = true;
+            });
+        };
+    }
+};
+
+}
+
+// SCYLLADB-6139: stop() on a registration resolves only after the invocation in flight
+// returned, and the callback is not invoked afterwards.
+SEASTAR_TEST_CASE(test_registration_stop_waits_for_in_flight_callback) {
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        e.execute_cql("CREATE KEYSPACE ks_stop WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}").get();
+        e.execute_cql("CREATE TABLE ks_stop.t1 (pk int PRIMARY KEY)").get();
+        e.execute_cql("ALTER TABLE ks_stop.t1 WITH auto_repair_enabled = true").get();
+
+        auto& mgr = e.cluster_config_manager();
+        mgr.local().refresh().get();
+
+        blocking_callback cb;
+        // Registered after the first pass, so the registration requests a pass of its own.
+        auto registration = mgr.local().register_config_callback("auto_repair_enabled", cb.make("ks_stop"));
+        cb.entered.get_future().get();
+
+        auto stopped = registration.stop();
+        for (int i = 0; i < 10; ++i) {
+            seastar::yield().get();
+        }
+        BOOST_REQUIRE(!stopped.available());
+        BOOST_REQUIRE(!cb.returned);
+
+        cb.release.set_value();
+        stopped.get();
+        BOOST_REQUIRE(cb.returned);
+
+        e.execute_cql("ALTER TABLE ks_stop.t1 WITH auto_repair_enabled = false").get();
+        mgr.local().refresh().get();
+        BOOST_REQUIRE_EQUAL(cb.calls, 1u);
+    });
+}
+
+// stop() waits only for its own callback: it resolves at once when no invocation of it is
+// in flight, also while the pass is awaiting another callback.
+SEASTAR_TEST_CASE(test_registration_stop_does_not_wait_for_other_callbacks) {
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        e.execute_cql("CREATE KEYSPACE ks_stop2 WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}").get();
+        e.execute_cql("CREATE TABLE ks_stop2.t1 (pk int PRIMARY KEY)").get();
+        e.execute_cql("ALTER TABLE ks_stop2.t1 WITH auto_repair_enabled = true").get();
+
+        auto& mgr = e.cluster_config_manager();
+        auto noop = [] (const db::cluster_config_manager::lookup_context&, std::optional<sstring>) {
+            return make_ready_future<>();
+        };
+        auto idle_registration = mgr.local().register_config_callback("auto_repair_enabled", noop);
+        auto other_registration = mgr.local().register_config_callback("auto_repair_enabled", noop);
+        mgr.local().refresh().get();
+
+        BOOST_REQUIRE(idle_registration.stop().available());
+        // A second stop(), on the now empty handle, is a no-op.
+        BOOST_REQUIRE(idle_registration.stop().available());
+
+        blocking_callback cb;
+        auto registration = mgr.local().register_config_callback("auto_repair_enabled", cb.make("ks_stop2"));
+        cb.entered.get_future().get();
+        BOOST_REQUIRE(other_registration.stop().available());
+
+        cb.release.set_value();
+        registration.stop().get();
+    });
+}
+
+// stop() resolves, without an error, when the invocation it waits for fails.
+SEASTAR_TEST_CASE(test_registration_stop_resolves_when_callback_fails) {
+    return do_with_cql_env_thread([] (cql_test_env& e) {
+        e.execute_cql("CREATE KEYSPACE ks_stop3 WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}").get();
+        e.execute_cql("CREATE TABLE ks_stop3.t1 (pk int PRIMARY KEY)").get();
+        e.execute_cql("ALTER TABLE ks_stop3.t1 WITH auto_repair_enabled = true").get();
+
+        auto& mgr = e.cluster_config_manager();
+        mgr.local().refresh().get();
+
+        blocking_callback cb;
+        auto registration = mgr.local().register_config_callback("auto_repair_enabled", cb.make("ks_stop3"));
+        cb.entered.get_future().get();
+
+        auto stopped = registration.stop();
+        BOOST_REQUIRE(!stopped.available());
+        cb.release.set_exception(std::runtime_error("injected callback failure"));
+        stopped.get();
+        BOOST_REQUIRE(!cb.returned);
     });
 }
 

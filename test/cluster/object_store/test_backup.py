@@ -17,9 +17,10 @@ import random
 from typing import Callable, Awaitable
 from dataclasses import dataclass
 from functools import partial
+from test import DEBUG_MODES
 from test.pylib.scylla_cluster_manager import ScyllaClusterManager
 from test.pylib.internal_types import ServerInfo
-from test.cluster.util import wait_for_cql_and_get_hosts, get_replication, new_test_keyspace, new_test_table, reconnect_driver
+from test.cluster.util import wait_for_cql_and_get_hosts, get_replication, new_test_keyspace, new_test_table, reconnect_driver, get_topology_coordinator
 from test.pylib.object_storage import keyspace_options
 from test.pylib.rest_client import read_barrier, HTTPError
 from test.pylib.util import unique_name, wait_all, wait_for_view
@@ -812,9 +813,9 @@ async def do_test_streaming_scopes(build_mode: str, manager: ScyllaClusterManage
     num_keys = 10
     original_min_tablet_count=5
 
-    scopes = ['rack', 'dc'] if build_mode == 'debug' else ['all', 'dc', 'rack', 'node']
+    scopes = ['rack', 'dc'] if build_mode in DEBUG_MODES else ['all', 'dc', 'rack', 'node']
     pros = [ True, False ] # Primary Replica Only
-    restored_min_tablet_counts = [original_min_tablet_count] if (build_mode == 'debug' or sstables_storage.object_storage is None) else [2, original_min_tablet_count, 10]
+    restored_min_tablet_counts = [original_min_tablet_count] if (build_mode in DEBUG_MODES or sstables_storage.object_storage is None) else [2, original_min_tablet_count, 10]
     
     async with new_test_keyspace(manager, f"WITH replication = {{'class': 'NetworkTopologyStrategy', 'replication_factor': {topology.rf}}}") as ks:
         await cql.run_async(f"CREATE TABLE {ks}.test ( pk text primary key, value int ) WITH tablets = {{'min_tablet_count': {original_min_tablet_count}}};")
@@ -876,6 +877,35 @@ async def test_restore_tablets(build_mode: str, manager: ScyllaClusterManager, o
     await do_test_restore_tablets(build_mode, manager, object_storage, topology, num_tables, num_restore_nodes)
 
 
+@pytest.mark.parametrize("topology", [topo(rf = 2, nodes = 2, racks = 2, dcs = 1)])
+async def test_restore_tablets_completions_do_not_collide(build_mode: str, manager: ScyllaClusterManager,
+                                                          s3_storage, topology):
+    '''Restoring several tables at once must leave ongoing_restore_requests empty.
+
+    Completions landing in the same balancer pass used to overwrite the set one at a time,
+    and several overwrites at one write timestamp merge as their union, so no removal
+    stuck: the plan never emptied and quiescing the topology never converged.
+    test_set_removals_in_one_batch_need_a_single_overwrite covers that mechanism
+    deterministically; this is only the end-to-end check that a real multi-table restore
+    leaves nothing behind, so it is kept deliberately light: two nodes and three tables.
+    CI runs a new test many times in parallel and the restores are serialised on the
+    coordinator, so an eight-node, eight-table variant exceeded the REST client's 300 s
+    wait_task() timeout under that load with no coordinator stall behind it.
+
+    The invariant is in the topology coordinator and has nothing to do with the storage
+    backend, so this runs on s3 only.
+    '''
+    await do_test_restore_tablets(build_mode, manager, s3_storage, topology, 3, 2)
+
+    cql = manager.get_cql()
+    rows = await cql.run_async(
+        "SELECT ongoing_restore_requests FROM system.topology WHERE key = 'topology'")
+    leftover = rows[0].ongoing_restore_requests if rows else None
+    assert not leftover, (
+        f"{len(leftover)} restore request(s) still listed in ongoing_restore_requests after every "
+        f"restore finished, so their removal did not stick: {leftover}")
+
+
 async def do_test_restore_tablets(build_mode: str, manager: ScyllaClusterManager, object_storage, topology, num_tables, num_restore_nodes, with_views=False):
     servers, host_ids = await create_cluster(topology, manager, logger, object_storage)
 
@@ -891,7 +921,11 @@ async def do_test_restore_tablets(build_mode: str, manager: ScyllaClusterManager
     # Create the keyspace, populate multiple tables, and back them all up
     async with new_test_keyspace(manager, f"WITH replication = {{'class': 'NetworkTopologyStrategy', 'replication_factor': {topology.rf}}}") as src_ks:
         async def create_table(cf):
-            await cql.run_async(f"CREATE TABLE {src_ks}.{cf} ( pk text primary key, value int ) WITH tablets = {{'min_tablet_count': {tablet_count}}};")
+            # Restore copies the sstable components as they are, so leave every table
+            # but the first uncompressed: the multi-table cases then restore both a
+            # compressed Data.db and a plain one with its CRC.db in the same run.
+            compression = '' if cf == tables[0] else " AND compression = {}"
+            await cql.run_async(f"CREATE TABLE {src_ks}.{cf} ( pk text primary key, value int ) WITH tablets = {{'min_tablet_count': {tablet_count}}}{compression};")
             insert_stmt = cql.prepare(f"INSERT INTO {src_ks}.{cf} (pk, value) VALUES (?, ?)")
             insert_stmt.consistency_level = ConsistencyLevel.ALL
             await asyncio.gather(*(cql.run_async(insert_stmt, (str(i), i)) for i in range(num_keys)))
@@ -1391,17 +1425,33 @@ async def test_restore_tablets_duplicate_after_failed_api_node(build_mode: str, 
         await manager.server_stop(servers[1].server_id, convict=True)
         with pytest.raises(aiohttp.client_exceptions.ClientConnectorError):
             await manager.api.wait_task(servers[1].ip_addr, tid)
-        await log.wait_for("All restore transitions for table .* completed", "Clearing restore transition for .* due to error", timeout=60)
+
+        # The task of the failed restore died with servers[1], so wait for the restore request itself to
+        # finish: a new request for the same table issued before that would join it instead of starting anew.
+        # The topology coordinator does not have to stay on servers[0] (a stalled leader is replaced), so read
+        # the request state from group0 rather than looking for the coordinator's log messages on one node.
+        # A node that is behind on group0 shows the request missing or not done yet, never done too early.
+        table_id = (await cql.run_async(f"SELECT id FROM system_schema.tables WHERE keyspace_name = '{ks}' AND table_name = 'test'"))[0].id
+
+        async def failed_restore_done():
+            rows = await cql.run_async(f"SELECT done, error FROM system.topology_requests WHERE restore_table_id = {table_id} ALLOW FILTERING")
+            return rows if rows and all(r.done for r in rows) else None
+        requests = await wait_for(failed_restore_done, deadline=time.time() + 60)
+        assert len(requests) == 1 and requests[0].error, f"the restore should have failed after the loss of servers[1]: {requests}"
 
         tid = await manager.api.restore_tablets(servers[3].ip_addr, ks, 'test', snap_name, servers[0].datacenter, object_storage.address, object_storage.bucket_name, manifests)
         await asyncio.wait_for(manager.api.wait_task(servers[3].ip_addr, tid), timeout=60)
 
         # The previous restore succeeded. Issue one more restore of the same table/tablets (same gid) and make
-        # sure it actually runs the restore action instead of being silently skipped.
-        mark = await log.mark()
+        # sure it actually runs the restore action instead of being silently skipped. Only the topology
+        # coordinator logs it, and which server that is is known only once the restore is done, so mark
+        # the log of every live server now and look in the coordinator's log afterwards.
+        logs = {s.server_id: await manager.server_open_log(s.server_id) for s in (servers[0], servers[2], servers[3])}
+        marks = {server_id: await server_log.mark() for server_id, server_log in logs.items()}
         tid = await manager.api.restore_tablets(servers[2].ip_addr, ks, 'test', snap_name, servers[0].datacenter, object_storage.address, object_storage.bucket_name, manifests)
         await asyncio.wait_for(manager.api.wait_task(servers[2].ip_addr, tid), timeout=60)
-        restored = await log.grep("Restoring tablet=", from_mark=mark)
+        coordinator = await manager.find_server_by_host_id(servers, await get_topology_coordinator(manager))
+        restored = await logs[coordinator.server_id].grep("Restoring tablet=", from_mark=marks[coordinator.server_id])
         assert len(restored) > 0, "Restore was skipped: coordinator reused stale _tablets state and did not restore any tablet"
 
 
@@ -2126,22 +2176,17 @@ async def test_aborted_decommision_reenables_snapshot(manager: ScyllaClusterMana
 
 
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
-async def test_drop_keyspace_during_tablet_restore(manager: ScyllaClusterManager, object_storage):
-    """Verify that dropping a keyspace while tablet restore is downloading
-    SSTables does not crash the node.
+@pytest.mark.parametrize("pause_at", ["download", "attach"])
+async def test_drop_keyspace_during_tablet_restore(manager: ScyllaClusterManager, object_storage, pause_at):
+    """Verify that dropping a keyspace during tablet restore does not crash the node.
 
-    The restore path in sstables_loader calls find_column_family() and then
-    download_sstable() which writes SSTable components to the table's data
-    directory.  If DROP KEYSPACE is applied concurrently, the data directory
-    is removed while download_sstable is writing — causing an ENOENT abort.
-
-    Uses the 'pause_download_sstable' error injection to pause the download
-    after find_column_family() has succeeded (table still exists), then issues
-    DROP KEYSPACE and releases the injection to trigger the race.
-
-    The fix acquires a stream_in_progress() phaser guard before downloading,
-    which makes table::stop() block until the download completes.
+    Restore touches the table's data directory twice - the download, and the attach
+    that follows it - and each needs its own stream_in_progress() guard to join the
+    handshake DROP makes through cf.await_pending_ops(). Unguarded, the directory is
+    removed mid-flight and the node aborts on a missing sstable component.
     """
+    injection = {"download": "pause_download_sstable", "attach": "pause_attach_sstable"}[pause_at]
+
     topology = topo(rf=2, nodes=2, racks=2, dcs=1)
     servers, host_ids = await create_cluster(topology, manager, logger, object_storage)
     await manager.disable_tablet_balancing()
@@ -2168,24 +2213,32 @@ async def test_drop_keyspace_during_tablet_restore(manager: ScyllaClusterManager
         f"CREATE KEYSPACE {ks} WITH replication = {{'class': 'NetworkTopologyStrategy', 'replication_factor': {topology.rf}}}")
     await cql.run_async(f"CREATE TABLE {ks}.{cf} (pk text PRIMARY KEY, value int) WITH tablets = {{'min_tablet_count': {tablet_count}, 'max_tablet_count': {tablet_count}}}")
 
-    await manager.api.enable_injection(servers[1].ip_addr, "pause_download_sstable", one_shot=True)
+    await manager.api.enable_injection(servers[1].ip_addr, injection, one_shot=True)
     server_log = await manager.server_open_log(servers[1].server_id)
     log_mark = await server_log.mark()
 
     manifests = [f'{s.server_id}/{snap_name}/manifest.json' for s in servers]
     tid = await manager.api.restore_tablets(servers[0].ip_addr, ks, cf, snap_name, servers[0].datacenter, object_storage.address, object_storage.bucket_name, manifests)
 
-    await manager.api.wait_for_injection_enter(servers[1].ip_addr, "pause_download_sstable")
+    await manager.api.wait_for_injection_enter(servers[1].ip_addr, injection)
 
-    # Issue DROP concurrently — with the fix stream_in_progress() guard blocks
-    # table::stop() until download completes; without the fix the data directory
-    # is removed and download_sstable gets ENOENT → node aborts.
     drop_task = asyncio.ensure_future(cql.run_async(f"DROP KEYSPACE {ks}"))
     await server_log.wait_for(f"Dropping keyspace {ks}", from_mark=log_mark)
 
-    await manager.api.message_injection(servers[1].ip_addr, "pause_download_sstable")
+    # Checked before releasing: an unguarded drop truncates the table, and the released
+    # restore then kills the node, failing the test on that instead of on this.
+    done, _ = await asyncio.wait([drop_task], timeout=5)
+    assert not done, f"DROP completed while the {pause_at} was in progress"
 
+    await manager.api.message_injection(servers[1].ip_addr, injection)
     await drop_task
+
+    # The DROP won the race, so the restore must have given up rather than carried on
+    # against a table which is gone. It has already done so by the time the DROP returns,
+    # since the DROP waits for the restore to let go of the table.
+    status = await manager.api.wait_task(servers[0].ip_addr, tid)
+    assert status['state'] == 'failed' and 'was dropped during restore' in status.get('error', ''), \
+        f"Expected the restore to fail on the dropped table, got {status}"
 
 
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')

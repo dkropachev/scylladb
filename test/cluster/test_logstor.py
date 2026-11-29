@@ -984,57 +984,6 @@ async def test_trigger_separator_flush(manager: ScyllaClusterManager):
             value = f"value_{i}_" + ('x' * (value_size - 20))
             await cql.run_async(f"INSERT INTO {ks}.test (pk, v) VALUES ({pk}, '{value}')")
 
-async def test_tablet_split_trigger_by_size(manager: ScyllaClusterManager):
-    """
-    Test that a logstor table automatically splits tablets when the data size
-    exceeds --target-tablet-size-in-bytes.
-
-    The split threshold is set to 300KB (~2 segments at 128KB each).
-    Writing 5 keys with ~100KB values fills 5 segments (~640KB total), which
-    exceeds the threshold and should trigger an automatic split.
-    After the split, all data must remain readable.
-    """
-    cmdline = [
-        '--logger-log-level', 'logstor=debug',
-        '--logger-log-level', 'load_balancer=debug',
-        '--target-tablet-size-in-bytes', '300000',
-        '--smp=1',
-    ]
-    cfg = {
-        'tablet_load_stats_refresh_interval_in_seconds': 1,
-        'experimental_features': ['logstor'],
-    }
-    servers = [await manager.server_add(cmdline=cmdline, config=cfg)]
-    cql = manager.get_cql()
-
-    s0_log = await manager.server_open_log(servers[0].server_id)
-
-    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1}") as ks:
-        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
-
-        assert await get_tablet_count(manager, servers[0], ks, 'test') == 1
-
-        s0_mark = await s0_log.mark()
-
-        # Write 5 keys with ~100KB values to fill 5 segments (~640KB total).
-        # This exceeds the 300KB target and should trigger a split.
-        value = 'x' * (100 * 1024)
-        for i in range(5):
-            await cql.run_async(f"INSERT INTO {ks}.test (pk, v) VALUES ({i}, '{value}')")
-
-        # Flush to assign segments to compaction groups so their size is
-        # visible to tablet load stats.
-        await manager.api.logstor_flush(servers[0].ip_addr)
-
-        await s0_log.wait_for('Detected tablet split for table', from_mark=s0_mark, timeout=60)
-        await asyncio.sleep(1)
-
-        # Verify all data is accessible after the split
-        for i in range(5):
-            rows = await cql.run_async(f"SELECT pk, v FROM {ks}.test WHERE pk = {i}")
-            assert len(rows) == 1, f"Key {i} not found after tablet split"
-            assert rows[0].v == value, f"Wrong value for key {i} after tablet split"
-
 async def test_tablet_split_and_merge(manager: ScyllaClusterManager):
     logger.info("Bootstrapping cluster")
     cmdline = [
@@ -1165,6 +1114,51 @@ async def test_tablet_intranode_migration(manager: ScyllaClusterManager):
             rows = await cql.run_async(f"SELECT pk, v FROM {ks}.test WHERE pk = {i}")
             assert len(rows) == 1, f"Expected 1 row for key {i} after tablet migration, but got {len(rows)}"
             assert rows[0].v == f"{i}_{value}", f"Expected value '{i}_{value}' for key {i} after tablet migration, but got {rows[0].v}"
+
+async def test_recovery_after_tablet_migration(manager: ScyllaClusterManager):
+    """
+    After a tablet migrates to another shard, the source shard still holds the tablet's records on
+    disk: the originals sit in the mixed segments they were written to, which the separator freed
+    without erasing once it had moved them. Recovery must neither fail the node on them nor revive
+    them - they belong to no compaction group of that shard - and it counts what it dropped.
+    """
+    cmdline = ['--logger-log-level', 'logstor=trace', '--smp=2']
+    cfg = {'experimental_features': ['logstor']}
+    s1 = await manager.server_add(cmdline=cmdline, config=cfg, property_file={"dc": "dc1", "rack": "rack1"})
+    servers = [s1]
+    cql, _ = await manager.get_ready_cql(servers)
+
+    await manager.disable_tablet_balancing()
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets={'initial': 1}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
+
+        nrows = 10
+        value = 'x' * (30 * 1024)
+        for i in range(nrows):
+            await cql.run_async(f"INSERT INTO {ks}.test (pk, v) VALUES ({i}, '{i}_{value}')")
+
+        # Moves the records into the tablet's own segments, which is what the migration streams,
+        # and frees the mixed segments with the originals still in them.
+        await manager.api.logstor_flush(s1.ip_addr)
+
+        tablet_token = 0
+        h1, src_shard = await get_tablet_replica(manager, s1, ks, 'test', tablet_token)
+        await manager.api.move_tablet(s1.ip_addr, ks, "test", h1, src_shard, h1, 1 - src_shard, tablet_token)
+
+        server_log = await manager.server_open_log(s1.server_id)
+        log_mark = await server_log.mark()
+        await manager.server_stop_gracefully(s1.server_id)
+        await manager.server_start(s1.server_id)
+        cql, _ = await manager.get_ready_cql(servers)
+
+        for i in range(nrows):
+            rows = await cql.run_async(f"SELECT pk, v FROM {ks}.test WHERE pk = {i}")
+            assert len(rows) == 1, f"Expected 1 row for key {i} after recovery, but got {len(rows)}"
+            assert rows[0].v == f"{i}_{value}", f"Wrong value for key {i} after recovery"
+
+        matches = await server_log.grep(r"Recovery complete: .*, (\d+) dropped records", from_mark=log_mark)
+        assert sum(int(m.group(1)) for _, m in matches) >= nrows
 
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
 async def test_tablet_migration_with_compaction(manager: ScyllaClusterManager):

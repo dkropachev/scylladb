@@ -335,6 +335,7 @@ future<bool> service::exists(const resource& r) const {
             return make_ready_future<bool>(true);
         }
         case resource_kind::service_level:
+        case resource_kind::object_storage:
             return make_ready_future<bool>(true);
 
         case resource_kind::functions: {
@@ -529,6 +530,8 @@ static sstring describe_resource_kind(const permission& perm, const resource& r,
             on_internal_error(log, "Granting permissions for service levels is not supported");
         case resource_kind::functions:
             return describe_udf_resource(perm, r, role);
+        case resource_kind::object_storage:
+            return seastar::format("GRANT {} ON ALL OBJECT STORAGE TO {};", permissions::to_string(perm), cql3::util::maybe_quote(role));
     }
 }
 
@@ -779,6 +782,11 @@ future<std::vector<permission_details>> list_filtered_permissions(
             });
         });
     });
+}
+
+future<> service::commit_mutations(::service::group0_batch&& mc) {
+    co_await std::move(mc).commit(_group0_client, _as, ::service::raft_timeout{});
+    co_await _group0_client.send_group0_read_barrier_to_live_members();
 }
 
 future<> commit_mutations(service& ser, ::service::group0_batch&& mc) {

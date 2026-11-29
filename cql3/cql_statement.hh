@@ -15,7 +15,7 @@
 
 #include "timeout_config.hh"
 #include "service/pager/query_plan.hh"
-#include "service/raft/raft_group0_client.hh"
+#include "service/raft/group0_fwd.hh"
 #include "audit/audit.hh"
 #include "utils/chunked_string.hh"
 
@@ -50,8 +50,12 @@ class query_options;
 using cql_warnings_vec = std::vector<sstring>;
 
 class cql_statement {
+private:
+    friend class query_processor;
+private:
     timeout_config_selector _timeout_config_selector;
     audit::audit_info_ptr _audit_info;
+    bool _may_use_token_aware_routing = false;
 protected:
     // Result set metadata, unset for statements which return no result
     // set. E.g. conditional modification statements and batches return a
@@ -69,7 +73,7 @@ public:
 
     explicit cql_statement(timeout_config_selector timeout_selector) : _timeout_config_selector(timeout_selector) {}
     cql_statement(cql_statement&& o) = default;
-    cql_statement(const cql_statement& o) : _timeout_config_selector(o._timeout_config_selector), _audit_info(o._audit_info ? std::make_unique<audit::audit_info>(*o._audit_info) : nullptr), _metadata(o._metadata) { }
+    cql_statement(const cql_statement& o) : _timeout_config_selector(o._timeout_config_selector), _audit_info(o._audit_info ? std::make_unique<audit::audit_info>(*o._audit_info) : nullptr), _may_use_token_aware_routing(o._may_use_token_aware_routing), _metadata(o._metadata) { }
     virtual ~cql_statement()
     { }
 
@@ -112,11 +116,11 @@ public:
      *
      * @param state the current query state
      * @param options options for this query (consistency, variables, pageSize, ...)
+     *
+     * Defined in query_processor.cc, because cql_statement has no .cc file of its own.
      */
     virtual seastar::future<seastar::shared_ptr<cql_transport::messages::result_message>>
-            execute_without_checking_exception_message(query_processor& qp, service::query_state& state, const query_options& options, std::optional<service::group0_guard> guard) const {
-        return execute(qp, state, options, std::move(guard));
-    }
+            execute_without_checking_exception_message(query_processor& qp, service::query_state& state, const query_options& options, std::optional<service::group0_guard> guard) const;
 
     virtual bool depends_on(std::string_view ks_name, std::optional<std::string_view> cf_name) const = 0;
 
@@ -160,6 +164,11 @@ public:
 
     audit::audit_info* get_audit_info() { return _audit_info.get(); }
     void set_audit_info(audit::audit_info_ptr&& info) { _audit_info = std::move(info); }
+
+    // Whether the driver can compute the token the statement is routed by. It
+    // can only if it got the partition key bind indices of the statement in its
+    // PREPARED metadata.
+    bool may_use_token_aware_routing() const { return _may_use_token_aware_routing; }
 
     virtual void sanitize_audit_info() {}
 };

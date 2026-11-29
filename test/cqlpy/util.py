@@ -482,3 +482,21 @@ class ScyllaMetrics:
                 if shard != 'total' and not has_or_label:
                     break
         return result
+    def label_values(self, name, label):
+        values = set()
+        for l in self._lines:
+            if l.startswith(name + '{'):
+                for kv in l[l.find('{') + 1:l.find('}')].split(','):
+                    key, val = kv.split('=')
+                    if key == label:
+                        values.add(val.strip('"'))
+        return values
+
+# The number of pages so far that re-derived their statement with the query
+# plan their paging state pins. Tests watch it to tell a real exercise of
+# that code from a vacuous pass. 0 on Cassandra.
+def paging_plan_rederivations(cql):
+    if not is_scylla(cql):
+        return 0
+    count = ScyllaMetrics.query(cql).get('scylla_cql_select_paging_plan_rederivations')
+    return count if count is not None else 0

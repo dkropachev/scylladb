@@ -34,7 +34,6 @@
 #include "service/topology_mutation.hh"
 #include "utils/assert.hh"
 #include "utils/error_injection.hh"
-#include "utils/per_task_value.hh"
 
 #include <seastar/core/smp.hh>
 #include <seastar/core/sleep.hh>
@@ -226,7 +225,10 @@ raft_server_for_group raft_group0::create_server_for_group0(raft::group_id gid, 
                                                             service::migration_manager& mm, bool enable_sm_immediately,
                                                             lw_shared_ptr<raft::server_stats> server_stats) {
     auto state_machine = std::make_unique<group0_state_machine>(
-            _client, mm, qp.proxy(), ss, _gossiper, _feat, enable_sm_immediately);
+            _client, mm, qp.proxy(), ss, _gossiper, _feat, enable_sm_immediately,
+            [gid, this] (std::exception_ptr e) {
+                abort_server_on_error(gid, fmt::format("state machine error, {:t}", e));
+            });
     auto& state_machine_ref = *state_machine;
     auto rpc = std::make_unique<group0_rpc>(_raft_gr.direct_fd(), *state_machine, _ms.local(), _raft_gr.failure_detector(), gid, my_id, _rpc_stats);
     // Keep a reference to a specific RPC class.
@@ -236,9 +238,7 @@ raft_server_for_group raft_group0::create_server_for_group0(raft::group_id gid, 
     auto* cl = qp.proxy().get_db().local().schema_commitlog();
     auto config = raft::server::configuration {
         .on_background_error = [gid, this](std::exception_ptr e) {
-            // The future will be waited indirectly in raft_group0::abort_and_drain.
-            (void)_raft_gr.abort_server(gid, fmt::format("background error, {:t}", e));
-            _status_for_monitoring = status_for_monitoring::aborted;
+            abort_server_on_error(gid, fmt::format("background error, {:t}", e));
         }
     };
     if (cl) {
@@ -262,7 +262,8 @@ raft_server_for_group raft_group0::create_server_for_group0(raft::group_id gid, 
         .rpc = rpc_ref,
         .persistence = persistence_ref,
         .state_machine = state_machine_ref,
-        .default_op_timeout_in_ms = qp.proxy().get_db().local().get_config().group0_raft_op_timeout_in_ms
+        .default_op_timeout_in_ms = qp.proxy().get_db().local().get_config().group0_raft_op_timeout_in_ms,
+        .is_group0 = true,
     };
 }
 
@@ -458,13 +459,16 @@ future<> raft_group0::start_server_for_group0(raft::group_id group0_id, service:
     auto srv_for_group0 = create_server_for_group0(group0_id, my_id, ss, qp, mm, enable_sm_immediately, server_stats);
     auto& persistence = srv_for_group0.persistence;
     auto& server = *srv_for_group0.server;
-    co_await with_scheduling_group(_sg, [this, &srv_for_group0, group0_id] (this auto self) -> future<> {
+    co_await with_scheduling_group(_sg, [this, &srv_for_group0, group0_id, enable_sm_immediately] (this auto self) -> future<> {
         _group0_sm = &dynamic_cast<group0_state_machine&>(srv_for_group0.state_machine);
         co_await _raft_gr.start_server_for_group(std::move(srv_for_group0));
         // Set _group0 immediately after the server is registered in _raft_gr._servers.
         // This ensures abort_and_drain()/destroy() can find and clean up the server
-        // even if enable_group0_state_machine() or later steps throw.
+        // even if enable_in_memory_state_machine() or later steps throw.
         _group0.emplace<raft::group_id>(group0_id);
+        if (!enable_sm_immediately) {
+            co_await _group0_sm->enable_in_memory_state_machine();
+        }
     });
     register_server_metrics(my_id, server, *server_stats);
 
@@ -484,9 +488,9 @@ future<> raft_group0::start_server_for_group0(raft::group_id group0_id, service:
     }
 }
 
-future<> raft_group0::enable_group0_state_machine() {
+future<> raft_group0::reload_schema_dependent_state() {
     SCYLLA_ASSERT(_group0_sm);
-    co_await _group0_sm->enable_in_memory_state_machine();
+    co_await _group0_sm->reload_schema_dependent_state();
 }
 
 future<> raft_group0::leadership_monitor_fiber() {
@@ -528,8 +532,9 @@ future<> raft_group0::join_group0(std::vector<gms::inet_address> seeds, shared_p
     auto group0_id = raft::group_id{co_await sys_ks.get_raft_group0_id()};
     if (group0_id) {
         // Group 0 ID present means we've already joined group 0 before.
+        // enable_immediately=true: the state machine is enabled from construction,
+        // so apply() and transfer_snapshot() process entries correctly from the start.
         co_await start_server_for_group0(group0_id, ss, qp, mm, true);
-        co_await enable_group0_state_machine();
         co_return;
     }
 
@@ -598,8 +603,9 @@ future<> raft_group0::join_group0(std::vector<gms::inet_address> seeds, shared_p
             utils::get_local_injector().inject("stop_after_bootstrapping_initial_raft_configuration",
                 [] { std::raise(SIGSTOP); });
 
+            // enable_immediately=true: the state machine is enabled from construction,
+            // so apply() and transfer_snapshot() process entries correctly from the start.
             co_await start_server_for_group0(group0_id, ss, qp, mm, true);
-            co_await enable_group0_state_machine();
             server = &_raft_gr.group0();
             // FIXME if we crash now or after getting added to the config but before storing group 0 ID,
             // we'll end with a bootstrapped server that possibly added some entries, but we won't remember that we have such a server
@@ -955,6 +961,29 @@ struct sleep_with_exponential_backoff {
     }
 };
 
+void raft_group0::abort_server_on_error(raft::group_id gid, sstring reason) {
+    _status_for_monitoring = status_for_monitoring::aborted;
+    if (utils::get_local_injector().is_enabled("delay_group0_abort_on_error") && !_shutdown_gate.is_closed()) {
+        // Lets a test act before the group 0 server is aborted. The gate makes
+        // abort_and_drain() wait for the delayed abort.
+        (void)with_gate(_shutdown_gate, [this, gid, reason = std::move(reason)] () mutable {
+            return delay_abort_server(gid, std::move(reason));
+        });
+        return;
+    }
+    // The future will be waited indirectly in raft_group0::abort_and_drain.
+    (void)_raft_gr.abort_server(gid, std::move(reason));
+}
+
+future<> raft_group0::delay_abort_server(raft::group_id gid, sstring reason) {
+    try {
+        co_await utils::get_local_injector().inject("delay_group0_abort_on_error", utils::wait_for_message(std::chrono::minutes(5)));
+    } catch (...) {
+        group0_log.warn("delay_group0_abort_on_error: {}", std::current_exception());
+    }
+    co_await _raft_gr.abort_server(gid, std::move(reason));
+}
+
 void raft_group0::register_metrics() {
     namespace sm = seastar::metrics;
     _metrics.add_group("raft_group0", {
@@ -972,38 +1001,37 @@ void raft_group0::register_server_metrics(raft::server_id my_id, const raft::ser
     // The group name predates the "raft_group0" one used elsewhere and is kept
     // so that the existing dashboards keep working.
     register_raft_server_stats_metrics(_server_metrics, stats, raft_metrics_options{.group_name = "raft", .labels = {id}});
-    // One sweep feeds every gauge of a scrape.
-    auto sample = make_lw_shared(utils::per_task_value([&server] { return server.get_status(); }));
+    auto status = sm::make_collector([&server] { return server.get_status(); });
     _server_metrics.add_group("raft", {
-        sm::make_gauge("in_memory_log_size", [sample] { return sample->get().in_memory_log_size; },
+        sm::make_gauge("in_memory_log_size", status, &raft::server_status::in_memory_log_size,
              sm::description("size of in-memory part of the log"), {id}),
-        sm::make_gauge("log_memory_usage", [sample] { return sample->get().log_memory_usage; },
+        sm::make_gauge("log_memory_usage", status, &raft::server_status::log_memory_usage,
              sm::description("memory usage of in-memory part of the log in bytes"), {id}),
-        sm::make_gauge("log_full", [sample] { return uint64_t(sample->get().log_full); },
-             sm::description("1 if the in-memory log reached max_follower_log_size, so entries from a leader are being refused"), {id}),
-        sm::make_gauge("log_last_index", [sample] { return sample->get().last_idx.value(); },
+        sm::make_gauge("log_full", status, &raft::server_status::log_full,
+             sm::description("1 if the in-memory log has no room under max_follower_log_size for the next entry from the leader, so entries from it are being refused"), {id}),
+        sm::make_gauge("log_last_index", status, [] (const raft::server_status& s) { return s.last_idx.value(); },
              sm::description("index of the last log entry"), {id}),
-        sm::make_gauge("log_last_term", [sample] { return sample->get().last_term.value(); },
+        sm::make_gauge("log_last_term", status, [] (const raft::server_status& s) { return s.last_term.value(); },
              sm::description("term of the last log entry"), {id}),
-        sm::make_gauge("snapshot_last_index", [sample] { return sample->get().last_snapshot_idx.value(); },
+        sm::make_gauge("snapshot_last_index", status, [] (const raft::server_status& s) { return s.last_snapshot_idx.value(); },
              sm::description("index of the snapshot"), {id}),
-        sm::make_gauge("snapshot_last_term", [sample] { return sample->get().last_snapshot_term.value(); },
+        sm::make_gauge("snapshot_last_term", status, [] (const raft::server_status& s) { return s.last_snapshot_term.value(); },
              sm::description("term of the snapshot"), {id}),
-        sm::make_gauge("state", [sample] { return sample->get().state; },
+        sm::make_gauge("state", status, &raft::server_status::state,
              sm::description("current state: 0 - follower, 1 - candidate, 2 - leader"), {id}),
-        sm::make_gauge("commit_index", [sample] { return sample->get().commit_idx.value(); },
+        sm::make_gauge("commit_index", status, [] (const raft::server_status& s) { return s.commit_idx.value(); },
              sm::description("commit index"), {id}),
-        sm::make_gauge("apply_index", [sample] { return sample->get().applied_idx.value(); },
+        sm::make_gauge("apply_index", status, [] (const raft::server_status& s) { return s.applied_idx.value(); },
              sm::description("applied index"), {id}),
-        sm::make_gauge("log_limiter_waiters", [sample] { return sample->get().log_limiter_waiters; },
+        sm::make_gauge("log_limiter_waiters", status, &raft::server_status::log_limiter_waiters,
              sm::description("Number of entries currently waiting for the in-memory log to shrink below max_log_size"), {id}),
-        sm::make_gauge("blocked_followers", [sample] { return sample->get().blocked.probe; },
+        sm::make_gauge("blocked_followers", status, [] (const raft::server_status& s) { return s.blocked.probe; },
              sm::description("Number of followers the leader cannot send entries to, the reason label can be probe (waiting for the reply to a probe of the follower's log), pipeline_full (the maximal number of append requests is in flight), snapshot (waiting for a snapshot transfer) or log_full (the follower reported that its log is full); followers the failure detector reports down are not counted"), {id, raft_blocked_reason_label("probe")}),
-        sm::make_gauge("blocked_followers", [sample] { return sample->get().blocked.pipeline_full; },
+        sm::make_gauge("blocked_followers", status, [] (const raft::server_status& s) { return s.blocked.pipeline_full; },
              sm::description("Number of followers the leader cannot send entries to, the reason label can be probe (waiting for the reply to a probe of the follower's log), pipeline_full (the maximal number of append requests is in flight), snapshot (waiting for a snapshot transfer) or log_full (the follower reported that its log is full); followers the failure detector reports down are not counted"), {id, raft_blocked_reason_label("pipeline_full")}),
-        sm::make_gauge("blocked_followers", [sample] { return sample->get().blocked.snapshot; },
+        sm::make_gauge("blocked_followers", status, [] (const raft::server_status& s) { return s.blocked.snapshot; },
              sm::description("Number of followers the leader cannot send entries to, the reason label can be probe (waiting for the reply to a probe of the follower's log), pipeline_full (the maximal number of append requests is in flight), snapshot (waiting for a snapshot transfer) or log_full (the follower reported that its log is full); followers the failure detector reports down are not counted"), {id, raft_blocked_reason_label("snapshot")}),
-        sm::make_gauge("blocked_followers", [sample] { return sample->get().blocked.log_full; },
+        sm::make_gauge("blocked_followers", status, [] (const raft::server_status& s) { return s.blocked.log_full; },
              sm::description("Number of followers the leader cannot send entries to, the reason label can be probe (waiting for the reply to a probe of the follower's log), pipeline_full (the maximal number of append requests is in flight), snapshot (waiting for a snapshot transfer) or log_full (the follower reported that its log is full); followers the failure detector reports down are not counted"), {id, raft_blocked_reason_label("log_full")}),
     });
 }

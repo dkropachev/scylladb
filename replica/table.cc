@@ -52,6 +52,7 @@
 #include "db/snapshot_types.hh"
 #include "db/extensions.hh"
 #include "query/query-result-writer.hh"
+#include "db/view/view.hh"
 #include "db/view/view_update_generator.hh"
 #include "utils/error_injection.hh"
 #include "utils/histogram_metrics_helper.hh"
@@ -806,6 +807,12 @@ public:
     compaction_group& compaction_group_for_logstor_segment(logstor::log_segment_id seg_id, dht::token first_token, dht::token last_token) const override {
         return get_compaction_group();
     }
+    compaction_group* maybe_compaction_group_for_token(dht::token token) const override {
+        return &get_compaction_group();
+    }
+    compaction_group* maybe_compaction_group_for_logstor_segment(dht::token first_token, dht::token last_token) const override {
+        return &get_compaction_group();
+    }
     storage_group& storage_group_for_token(dht::token token) const override {
         return *_single_sg;
     }
@@ -969,13 +976,8 @@ public:
         auto local_replica = locator::tablet_replica{_my_host_id, this_shard_id()};
 
         for (auto tid : tmap.tablet_ids()) {
-            if (!tmap.has_replica(tid, local_replica)) {
-                continue;
-            }
-
-            // if the tablet was cleaned up already on this replica, don't allocate a storage group for it.
-            auto trinfo = tmap.get_tablet_transition_info(tid);
-            if (trinfo && locator::is_post_cleanup(local_replica, tmap.get_tablet_info(tid), *trinfo)) {
+            if (locator::get_tablet_storage_state(local_replica, tmap.get_tablet_info(tid), tmap.get_tablet_transition_info(tid))
+                    == locator::tablet_storage_state::absent) {
                 continue;
             }
 
@@ -1003,6 +1005,8 @@ public:
     compaction_group& compaction_group_for_token_range(sstring desc, dht::token first_token, dht::token last_token) const;
     compaction_group& compaction_group_for_sstable(const sstables::shared_sstable& sst) const override;
     compaction_group& compaction_group_for_logstor_segment(logstor::log_segment_id seg_id, dht::token first_token, dht::token last_token) const override;
+    compaction_group* maybe_compaction_group_for_token(dht::token token) const override;
+    compaction_group* maybe_compaction_group_for_logstor_segment(dht::token first_token, dht::token last_token) const override;
 
     storage_group& storage_group_for_token(dht::token token) const override {
         return storage_group_for_id(storage_group_of(token));
@@ -1054,6 +1058,10 @@ std::optional<locator::tablet_routing_info_v2> table::tablet_routing_info_v2_for
         return std::nullopt;
     }
     return _erm->check_tablet_version(token, block);
+}
+
+bool table::uses_static_sharding() const {
+    return !_erm || _erm->get_replication_strategy().is_vnode_based();
 }
 
 storage_group::storage_group(compaction_group_ptr cg)
@@ -1706,6 +1714,20 @@ compaction_group& tablet_storage_group_manager::compaction_group_for_logstor_seg
     return compaction_group_for_token_range(std::move(desc), first_token, last_token);
 }
 
+compaction_group* tablet_storage_group_manager::maybe_compaction_group_for_token(dht::token token) const {
+    auto* sg = maybe_storage_group_for_id(schema(), tablet_id_for_token(token));
+    return sg ? &*sg->select_compaction_group(token, tablet_map()) : nullptr;
+}
+
+compaction_group* tablet_storage_group_manager::maybe_compaction_group_for_logstor_segment(dht::token first_token, dht::token last_token) const {
+    const auto first_id = tablet_id_for_token(first_token);
+    if (first_id != tablet_id_for_token(last_token)) {
+        return nullptr;
+    }
+    auto* sg = maybe_storage_group_for_id(schema(), first_id);
+    return sg ? &*sg->select_compaction_group(first_token, last_token, tablet_map()) : nullptr;
+}
+
 compaction_group& table::compaction_group_for_sstable(const sstables::shared_sstable& sst) const {
     return _sg_manager->compaction_group_for_sstable(sst);
 }
@@ -1812,7 +1834,7 @@ future<utils::chunked_vector<logstor::segment_snapshot>> table::take_logstor_sna
 }
 
 future<std::unique_ptr<logstor::segment_stream_sink>> table::create_logstor_segment_sink(replica::database& db) {
-    return get_logstor_segment_manager().create_segment_output_stream(db);
+    return get_logstor_segment_manager().create_segment_output_stream(db.logstor_catalog());
 }
 
 future<utils::chunked_vector<sstables::entry_descriptor>>
@@ -2001,6 +2023,7 @@ table::update_cache(compaction_group& cg, lw_shared_ptr<memtable> m, std::vector
         for (auto& sst : ssts) {
             add_sstable(cg, sst);
             update_stats_for_new_sstable(sst);
+            _large_data_guardrail->register_sstable(sst);
         }
         m->mark_flushed(std::move(new_ssts_ms));
         try_trigger_compaction(cg);
@@ -2012,12 +2035,18 @@ table::update_cache(compaction_group& cg, lw_shared_ptr<memtable> m, std::vector
     }
 }
 
-logstor::logstor_group& table::get_logstor_group(dht::token token) {
-    return compaction_group_for_token(token).as_logstor_group();
-}
-
 logstor::logstor_group& table::get_logstor_group(logstor::log_segment_id seg_id, dht::token first_token, dht::token last_token) {
     return compaction_group_for_logstor_segment(seg_id, first_token, last_token).as_logstor_group();
+}
+
+logstor::logstor_group* table::maybe_get_logstor_group(dht::token token) {
+    auto* cg = _sg_manager->maybe_compaction_group_for_token(token);
+    return cg ? &cg->as_logstor_group() : nullptr;
+}
+
+logstor::logstor_group* table::maybe_get_logstor_group(dht::token first_token, dht::token last_token) {
+    auto* cg = _sg_manager->maybe_compaction_group_for_logstor_segment(first_token, last_token);
+    return cg ? &cg->as_logstor_group() : nullptr;
 }
 
 // Handles permit management only, used for situations where we don't want to inform
@@ -2237,6 +2266,11 @@ table::seal_active_memtable(compaction_group& cg, flush_permit&& flush_permit) n
     co_await std::move(previous_flush);
     // keep `op` alive until after previous_flush resolves
 
+    // Flushes of the group run concurrently, and a later sealed memtable may
+    // land first. The watermark may only advance once every memtable sealed
+    // before this one is in sstables too, which previous_flush waited for.
+    cg._highest_flushed_rp = std::max(cg._highest_flushed_rp, old->replay_position());
+
     // FIXME: release commit log
     // FIXME: provide back-pressure to upper layers
 }
@@ -2308,11 +2342,6 @@ table::try_flush_memtable_to_sstable(compaction_group& cg, lw_shared_ptr<memtabl
 
         co_await update_cache(cg, old, newtabs);
 
-        for (const auto& sst : newtabs) {
-            _large_data_guardrail->register_sstable(sst);
-        }
-        _large_data_guardrail->on_flush();
-
         co_await utils::get_local_injector().inject("replica_post_flush_after_update_cache", [this] (auto& handler) -> future<> {
             const auto this_table_name = format("{}.{}", _schema->ks_name(), _schema->cf_name());
             if (this_table_name == handler.get("table_name")) {
@@ -2322,6 +2351,8 @@ table::try_flush_memtable_to_sstable(compaction_group& cg, lw_shared_ptr<memtabl
                 tlogger.info("error injection handler replica_post_flush_after_update_cache: resuming flush for table {}", this_table_name);
             }
         });
+
+        _large_data_guardrail->on_flush();
 
         cg.memtables()->erase(old);
         tlogger.debug("Memtable for {}.{} replaced, into {} sstables", old->schema()->ks_name(), old->schema()->cf_name(), newtabs.size());
@@ -2358,8 +2389,8 @@ table::stop() noexcept {
     auto gate_closed_fut = _async_gate.close();
     co_await when_all(
         _pending_reads_phaser.close(),
-        _pending_writes_phaser.close(),
-        _pending_streams_phaser.close());
+        close_writes(),
+        close_streams());
     // Allow parallel flushes from the commitlog path
     // to synchronize with table::stop
     {
@@ -2518,6 +2549,14 @@ uint64_t compaction_group::live_disk_space_used() const noexcept {
     return _main_sstables->bytes_on_disk() + _maintenance_sstables->bytes_on_disk() + logstor_disk_space_used();
 }
 
+uint64_t compaction_group::logstor_live_record_bytes() const noexcept {
+    return _t.uses_logstor() ? logstor_segments().live_record_bytes() : 0;
+}
+
+uint64_t compaction_group::data_size() const noexcept {
+    return _main_sstables->bytes_on_disk() + _maintenance_sstables->bytes_on_disk() + logstor_live_record_bytes();
+}
+
 utils::file_size_stats compaction_group::live_sstable_disk_space_used() const noexcept {
     return _main_sstables->get_file_size_stats() + _maintenance_sstables->get_file_size_stats();
 }
@@ -2525,6 +2564,14 @@ utils::file_size_stats compaction_group::live_sstable_disk_space_used() const no
 uint64_t storage_group::live_disk_space_used() const {
     auto cgs = const_cast<storage_group&>(*this).compaction_groups_immediate();
     return std::ranges::fold_left(cgs | std::views::transform(std::mem_fn(&compaction_group::live_disk_space_used)), uint64_t(0), std::plus{});
+}
+
+uint64_t storage_group::data_size() const {
+    uint64_t size = 0;
+    for_each_compaction_group([&size] (const compaction_group_ptr& cg) {
+        size += cg->data_size();
+    });
+    return size;
 }
 
 uint64_t compaction_group::total_disk_space_used() const noexcept {
@@ -2580,8 +2627,7 @@ utils::file_size_stats table::total_disk_space_used() const {
 }
 
 void table::rebuild_large_data_index() {
-    auto& sstables = *get_sstables();
-    _large_data_guardrail->rebuild(sstables);
+    _large_data_guardrail->rebuild(*get_sstables());
 }
 
 future<table::sstable_list_permit>
@@ -2799,10 +2845,17 @@ compaction_group::do_update_sstable_sets_on_compaction_completion(compaction::co
             std::optional<lw_shared_ptr<sstables::sstable_set>> new_maintenance_sstables;
         };
         std::unordered_map<compaction_group*, replacement_desc> _cg_desc;
+        std::vector<sstables::shared_sstable> _sstables_to_register;
     public:
         explicit sstable_list_updater(compaction_group& cg, table::sstable_list_builder& builder, compaction::compaction_completion_desc& d, bool& attached)
             : _t(cg._t), _cg(cg), _builder(builder), _desc(d), _attached(attached) {}
         virtual future<> prepare() override {
+            std::unordered_set<sstables::shared_sstable> inputs(_desc.old_sstables.begin(), _desc.old_sstables.end());
+            for (auto& sst : _desc.new_sstables) {
+                if (!inputs.contains(sst)) {
+                    _sstables_to_register.push_back(sst);
+                }
+            }
             // Segregate output sstables according to their owner compaction group.
             // If not in splitting mode, then all output sstables will belong to the same group.
             for (auto& sst : _desc.new_sstables) {
@@ -2865,6 +2918,15 @@ compaction_group::do_update_sstable_sets_on_compaction_completion(compaction::co
             for (auto& [cg, d] : _cg_desc) {
                 cg->backlog_tracker_adjust_charges(d.main_sstable_set_builder_result.removed_sstables, d.desc.new_sstables);
             }
+            // _desc.new_gc_sstables are deliberately left out. They hold only data this
+            // compaction is dropping, they exist just long enough to keep a crash from
+            // resurrecting it, and they are released by the same compaction that
+            // created them. Their large-partition, large-row and large-collection
+            // records describe garbage, so feeding them to the guardrail would report
+            // limit violations for data that is on its way out.
+            for (auto& sst : _sstables_to_register) {
+                _t._large_data_guardrail->register_sstable(sst);
+            }
             // The outputs are attached now, so the caller must not unlink them on failure of
             // whatever runs later in this function.
             _attached = true;
@@ -2884,15 +2946,6 @@ compaction_group::do_update_sstable_sets_on_compaction_completion(compaction::co
     cache.refresh_snapshot();
 
     _t.rebuild_statistics();
-    // desc.new_gc_sstables are deliberately left out. They hold only data this
-    // compaction is dropping, they exist just long enough to keep a crash from
-    // resurrecting it, and they are released by the same compaction that
-    // created them. Their large-partition, large-row and large-collection
-    // records describe garbage, so feeding them to the guardrail would report
-    // limit violations for data that is on its way out.
-    for (auto& sst : desc.new_sstables) {
-        _t._large_data_guardrail->register_sstable(sst);
-    }
 
     co_await builder.delete_sstables_atomically(unused_sstables_for_deletion(std::move(desc)));
 }
@@ -3458,6 +3511,13 @@ public:
     bool is_auto_compaction_disabled_by_user() const noexcept override {
         return _t.is_auto_compaction_disabled_by_user();
     }
+    std::optional<std::chrono::seconds> scrub_period() const noexcept override {
+        // The repairing view sstables cannot compact, keep automatic scrub disabled for them.
+        if (_cg.is_repairing_view(this)) {
+            return std::nullopt;
+        }
+        return _t.scrub_period();
+    }
     bool tombstone_gc_enabled() const noexcept override {
         return _t.tombstone_gc_enabled()  &&  _cg.tombstone_gc_enabled();
     }
@@ -3675,13 +3735,38 @@ table::table(schema_ptr schema, config config, lw_shared_ptr<const storage_optio
 
 void table::on_flush_timer() {
     tlogger.debug("on table {}.{} flush timer, period {}ms", _schema->ks_name(), _schema->cf_name(), _schema->memtable_flush_period());
-    (void)with_gate(_async_gate, [this] {
-        return flush().finally([this] {
-            if (_schema->memtable_flush_period() > 0) {
-                _flush_timer.rearm(timer<lowres_clock>::clock::now() + std::chrono::milliseconds(_schema->memtable_flush_period()));
+    // Not a coroutine lambda: with_gate() doesn't keep the closure alive across suspension points.
+    (void)with_gate(_async_gate, [this] { return flush_on_timer(); });
+}
+
+future<> table::flush_on_timer() {
+    const auto period = std::chrono::milliseconds(_schema->memtable_flush_period());
+    const auto now = lowres_clock::now();
+    // Earliest time any compaction group's active memtable becomes a period old.
+    auto next = lowres_clock::time_point::max();
+    if (!_pending_flushes_phaser.is_closed()) {
+        auto op = _pending_flushes_phaser.start();
+        co_await parallel_foreach_compaction_group([&] (compaction_group& cg) -> future<> {
+            const auto due = cg.memtables()->back()->created_at() + period;
+            // Memtable was created recently (another trigger flushed): wait until it is a period old.
+            if (due > now) {
+                next = std::min(next, due);
+                co_return;
+            }
+            if (cg.memtables()->back()->empty()) {
+                next = std::min(next, now + period);
+                co_return;
+            }
+            co_await cg.flush();
+            // A non-flushable list keeps its memtable; never re-arm before now + period.
+            next = std::min(next, std::max(cg.memtables()->back()->created_at(), now) + period);
+        }).finally([&] {
+            // set_schema() re-arms the timer itself on every schema change.
+            if (_schema->memtable_flush_period() > 0 && !_flush_timer.armed() && !_async_gate.is_closed()) {
+                _flush_timer.rearm(next == lowres_clock::time_point::max() ? now + period : next);
             }
         });
-    });
+    }
 }
 
 // The following functions return true if we should return the tablet size of a tablet in
@@ -3742,7 +3827,7 @@ locator::combined_load_stats tablet_storage_group_manager::table_load_stats() co
         auto tid = locator::tablet_id(id);
         locator::global_tablet_id gid { _t.schema()->id(), tid };
         locator::tablet_replica me { _my_host_id, this_shard_id() };
-        const uint64_t tablet_size = sg.live_disk_space_used();
+        const uint64_t tablet_size = sg.data_size();
 
         auto transition = _tablet_map->get_tablet_transition_info(tid);
         auto& info = _tablet_map->get_tablet_info(tid);
@@ -4046,18 +4131,16 @@ void tablet_storage_group_manager::update_effective_replication_map(
         .host = erm.get_token_metadata().get_my_id(),
         .shard = this_shard_id()
     };
-    auto tablet_migrates_in = [this_replica] (locator::tablet_transition_info& transition_info) {
-        return transition_info.stage == locator::tablet_transition_stage::allow_write_both_read_old && transition_info.pending_replica == this_replica;
-    };
     bool tablet_migrating_in = false;
     for (auto& transition : new_tablet_map->transitions()) {
         auto tid = transition.first;
         auto transition_info = transition.second;
-        if (!_storage_groups.contains(tid.value()) && tablet_migrates_in(transition_info)) {
+        const auto state = locator::get_tablet_storage_state(this_replica, new_tablet_map->get_tablet_info(tid), &transition_info);
+        if (!_storage_groups.contains(tid.value()) && state == locator::tablet_storage_state::present) {
             auto range = new_tablet_map->get_token_range(tid);
             _storage_groups[tid.value()] = allocate_storage_group(*new_tablet_map, tid, std::move(range));
             tablet_migrating_in = true;
-        } else if (_storage_groups.contains(tid.value()) && locator::is_post_cleanup(this_replica, new_tablet_map->get_tablet_info(tid), transition_info)) {
+        } else if (_storage_groups.contains(tid.value()) && state == locator::tablet_storage_state::absent) {
             // The storage group should be cleaned up and stopped at this point usually by the tablet cleanup stage,
             // unless the storage group was allocated after tablet cleanup was completed for this node. This could
             // happen if the node was restarted after tablet cleanup was run but before moving to the next stage. To
@@ -4261,6 +4344,22 @@ logalloc::occupancy_stats table::occupancy() const {
 
 db::replay_position table::highest_flushed_replay_position() const {
     return _highest_flushed_rp;
+}
+
+db::replay_position table::highest_flushed_replay_position(const dht::token_range& range) const {
+    // The storage groups of a range are flushed independently, so only the
+    // lowest of their flushed positions covers the whole range: a mutation
+    // of the range at or below it is in an sstable whichever group owns it.
+    // A group which was never flushed has the invalid position, which is the
+    // lowest one, so a range with such a group gets no valid position.
+    std::optional<db::replay_position> rp;
+    for (const auto& sg : storage_groups_for_token_range(range)) {
+        for (const auto& cg : sg->compaction_groups_immediate()) {
+            const auto& cg_rp = cg->highest_flushed_replay_position();
+            rp = rp ? std::min(*rp, cg_rp) : cg_rp;
+        }
+    }
+    return rp.value_or(db::replay_position());
 }
 
 class snapshot_writer {
@@ -4924,12 +5023,15 @@ db::commitlog* table::commitlog() const {
     return _commitlog;
 }
 
+static bool large_data_guardrail_enabled(const schema& s) {
+    return s.large_data_guardrails_enabled()
+        && !is_internal_keyspace(s.ks_name())
+        && !s.is_view()
+        && !cdc::is_log_name(s.cf_name());
+}
+
 shared_ptr<db::large_data_guardrail_base> table::make_large_data_guardrail() const {
-    bool enabled = _schema->large_data_guardrails_enabled()
-        && !is_internal_keyspace(_schema->ks_name())
-        && !_schema->is_view()
-        && !cdc::is_log_name(_schema->cf_name());
-    if (enabled) {
+    if (large_data_guardrail_enabled(*_schema)) {
         return make_shared<db::large_data_guardrail>(_config.guardrail_config);
     }
     return db::noop_large_data_guardrail::instance();
@@ -4952,8 +5054,12 @@ void table::set_schema(schema_ptr s) {
     if (_counter_cell_locks) {
         _counter_cell_locks->set_schema(s);
     }
+    const bool large_data_guardrail_toggled = large_data_guardrail_enabled(*s) != large_data_guardrail_enabled(*_schema);
     _schema = std::move(s);
-    _large_data_guardrail = make_large_data_guardrail();
+    if (large_data_guardrail_toggled) {
+        _large_data_guardrail->rebuild({});
+        _large_data_guardrail = make_large_data_guardrail();
+    }
     _large_data_guardrail->rebuild(*get_sstables());
 
     for (auto&& v : _views) {
@@ -5182,11 +5288,17 @@ void table::do_apply(compaction_group& cg, db::rp_handle&& h, Args&&... args) {
     _stats.writes.mark(lc);
 }
 
-api::timestamp_type table::get_max_timestamp_for_tablet(locator::tablet_id tid) const {
-    return std::ranges::max(storage_group_for_id(tid.value()).compaction_groups_immediate()
-        | std::views::transform([](const compaction_group_ptr& cg_ptr) {
-            return std::max(cg_ptr->max_seen_timestamp(), cg_ptr->max_memtable_timestamp());
-        }));
+std::optional<api::timestamp_type> table::get_max_timestamp_for_token_range(dht::token_range range) const {
+    const auto sgs = storage_groups_for_token_range(std::move(range));
+    if (sgs.empty()) {
+        return std::nullopt;
+    }
+    return std::ranges::max(sgs | std::views::transform([](const storage_group_ptr& sg) {
+        return std::ranges::max(sg->compaction_groups_immediate()
+            | std::views::transform([](const compaction_group_ptr& cg_ptr) {
+                return std::max(cg_ptr->max_seen_timestamp(), cg_ptr->max_memtable_timestamp());
+            }));
+    }));
 }
 
 // Runs func, which applies a write to the memtable of a compaction group, once
@@ -5493,6 +5605,18 @@ table::disable_auto_compaction() {
         co_await parallel_foreach_compaction_group([this] (compaction_group& cg) {
             return get_logstor_compaction_manager().stop_ongoing_compactions(cg.as_logstor_group());
         });
+    }
+}
+
+void table::set_scrub_period(std::optional<std::chrono::seconds> period) {
+    if (period == _scrub_period) {
+        return;
+    }
+    _scrub_period = period;
+    if (period) {
+        tlogger.info0("Automatic scrub period for {}.{} set to {}", _schema->ks_name(), _schema->cf_name(), *period);
+    } else {
+        tlogger.info0("Automatic scrub disabled for {}.{}", _schema->ks_name(), _schema->cf_name());
     }
 }
 
@@ -5988,7 +6112,7 @@ future<> table::flush_compaction_groups(storage_group& sg) {
     }
 }
 
-future<> table::cleanup_compaction_groups(database& db, db::system_keyspace& sys_ks, locator::tablet_id tid, storage_group& sg) {
+future<> table::cleanup_compaction_groups(db::system_keyspace& sys_ks, locator::tablet_id tid, storage_group& sg) {
     for (auto& cg_ptr : sg.compaction_groups_immediate()) {
         co_await cg_ptr->cleanup();
         // FIXME: at this point _highest_rp might be greater than the replay_position of the last cleaned mutation,
@@ -5998,12 +6122,8 @@ future<> table::cleanup_compaction_groups(database& db, db::system_keyspace& sys
         // in the first place, but it would be better to extract the exact replay_position from
         // the actually flushed/deleted sstables, like discard_sstable() does, so that the mutations
         // cleaned from sstables are exactly the same as the ones cleaned from commitlog.
+        // This also drops the unneeded records, which apply only to deleted commitlog segments.
         co_await sys_ks.save_commitlog_cleanup_record(schema()->id(), sg.token_range(), _highest_rp);
-        // This is the only place (outside of reboot) where we delete unneeded commitlog cleanup
-        // records. This isn't ideal -- it would be more natural if the unneeded records
-        // were deleted as soon as they become unneeded -- but this gets the job done with a
-        // minimal amount of code.
-        co_await sys_ks.drop_old_commitlog_cleanup_records(db.commitlog()->min_position());
     }
 
     tlogger.info("Cleaned up tablet {} of table {}.{} successfully.", tid, _schema->ks_name(), _schema->cf_name());
@@ -6023,7 +6143,7 @@ future<> table::cleanup_tablet(database& db, db::system_keyspace& sys_ks, locato
     // compaction_group::stop takes care of flushing.
     co_await stop_compaction_groups(sg);
     co_await utils::get_local_injector().inject("delay_tablet_compaction_groups_cleanup", std::chrono::seconds(5));
-    co_await cleanup_compaction_groups(db, sys_ks, tid, sg);
+    co_await cleanup_compaction_groups(sys_ks, tid, sg);
 }
 
 future<> table::cleanup_tablet_without_deallocation(database& db, db::system_keyspace& sys_ks, locator::tablet_id tid) {
@@ -6032,7 +6152,7 @@ future<> table::cleanup_tablet_without_deallocation(database& db, db::system_key
 
     co_await clear_inactive_reads_for_tablet(db, sg);
     co_await flush_compaction_groups(sg);
-    co_await cleanup_compaction_groups(db, sys_ks, tid, sg);
+    co_await cleanup_compaction_groups(sys_ks, tid, sg);
 }
 
 // Retires the memtables of every compaction group of the tablet. The replacements are

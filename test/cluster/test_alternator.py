@@ -31,7 +31,7 @@ import threading
 import random
 import re
 
-from test.cluster.util import get_replication
+from test.cluster.util import get_replication, FeatureConfig
 from test.pylib.scylla_cluster_manager import ScyllaClusterManager
 from test.pylib.util import wait_for
 from test.pylib.rest_client import inject_error
@@ -394,51 +394,48 @@ async def test_localnodes_joining_nodes(manager: ScyllaClusterManager):
     """
     # Start a cluster with one node, and then bring up a second node,
     # pausing its bootstrap (with an injection) in JOINING state.
+    # The "delay_node_bootstrap" injection pauses the topology coordinator
+    # (the first node) while the new node is still in "bootstrapping" state,
+    # until we send the injection a message. An injection on the joining node
+    # itself (such as "delay_bootstrap_120s") is not enough: it only delays
+    # that node's own startup, while the coordinator may still complete the
+    # bootstrap and make the node NORMAL.
     # We need to start the second node in the background, because server_add()
     # will wait for the bootstrap to complete - which we don't want to do.
     server = await manager.server_add(config=alternator_config)
-    task = asyncio.create_task(manager.server_add(config=alternator_config | {'error_injections_at_startup': ['delay_bootstrap_120s']}))
-    # Sleep until the first node knows of the second one as a "live node"
-    # (we check this with the REST API's /gossiper/endpoint/live.
-    async def check_two_live_nodes():
-        j = await manager.api.client.get_json("/gossiper/endpoint/live", host=server.ip_addr)
-        if len(j) == 1:
-            return None # try again
-        elif len(j) == 2:
-            return True
-        else:
-            return False
-    assert await wait_for(check_two_live_nodes, time.time() + 60)
-
-    # At this point the second node is live, but hasn't finished bootstrapping
-    # (we delayed that with the injection). So the "/localnodes" should still
-    # return just one node - not both. Reproduces #19694 (two nodes used to
-    # be returned)
-    localnodes_request = f"http://{server.ip_addr}:{alternator_config['alternator_port']}/localnodes"
-    response = requests.get(localnodes_request)
-    j = json.loads(response.content.decode('utf-8'))
-    assert len(j) == 1
-
-    # We don't want to wait for the second server to finish its long
-    # injection-caused bootstrap delay, so we won't check here that when the
-    # second server finally comes up, both nodes will finally be visible in
-    # /localnodes. This case is checked in other tests, where bootstrap
-    # finishes normally, so we don't need to check this case again here.
-    # But we can't just finish here with "task" unwaited or we'll get a
-    # warning about an unwaited coroutine, and the ScyllaClusterManager's
-    # tasks_history will wait for it anyway. For the same reason we can't
-    # task.cancel() (this will cause ScyllaClusterManager's tasks_history
-    # to report the ScyllaClusterManager got BROKEN and fail the next test).
-    # The solution is kill (with SIGKILL) the server currently starting and
-    # then the "await task" will quickly finish (and report a "Failed to add
-    # server" error).
-    # Without this trick, this test will take 2 minutes of wait to finish.
-    for server in await manager.starting_servers():
-        await manager.server_stop(server.server_id, convict=False)
+    await manager.api.enable_injection(server.ip_addr, 'delay_node_bootstrap', one_shot=True)
+    task = asyncio.create_task(manager.server_add(config=alternator_config))
     try:
+        await manager.api.wait_for_injection_enter(server.ip_addr, 'delay_node_bootstrap', deadline=time.time() + 300)
+        # Sleep until the first node knows of the second one as a "live node"
+        # (we check this with the REST API's /gossiper/endpoint/live.
+        async def check_two_live_nodes():
+            j = await manager.api.client.get_json("/gossiper/endpoint/live", host=server.ip_addr)
+            if len(j) == 1:
+                return None # try again
+            elif len(j) == 2:
+                return True
+            else:
+                return False
+        assert await wait_for(check_two_live_nodes, time.time() + 60)
+
+        # At this point the second node is live, but hasn't finished bootstrapping
+        # (we delayed that with the injection). So the "/localnodes" should still
+        # return just one node - not both. Reproduces #19694 (two nodes used to
+        # be returned)
+        localnodes_request = f"http://{server.ip_addr}:{alternator_config['alternator_port']}/localnodes"
+        response = requests.get(localnodes_request)
+        j = json.loads(response.content.decode('utf-8'))
+        assert len(j) == 1
+    finally:
+        # Let the second node finish its bootstrap - also if a check above
+        # failed, so the test does not leave it stuck in the injection.
+        # If the injection wasn't entered yet, the message is remembered
+        # and releases it when it is entered.
+        # That both nodes are then visible in /localnodes is checked in
+        # other tests, so we don't check it again here.
+        await manager.api.message_injection(server.ip_addr, 'delay_node_bootstrap')
         await task
-    except Exception as e:
-        assert 'Failed to add server' in str(e)
 
 async def test_localnodes_multi_dc_multi_rack(manager: ScyllaClusterManager):
     """A test for /localnodes on a more general setup, with multiple DCs and
@@ -1160,6 +1157,50 @@ async def test_concurrent_modify_tags(manager: ScyllaClusterManager, op):
                 barrier.reset()
     finally:
         alternators[0].meta.client.delete_table(TableName=table_name)
+
+@pytest.mark.skip_mode(mode='release', reason='dev mode is enough for this test')
+@pytest.mark.skip_mode(mode='debug', reason='dev mode is enough for this test')
+async def test_ddl_waiting_for_group0_does_not_hold_shutdown(manager: ScyllaClusterManager):
+    """A CreateTable that waits for group0 must not hold up a graceful
+       shutdown. The test removes the group0 quorum, so CreateTable waits in
+       group0, and then stops the node. The stop must end long before the
+       group0 timeout, and CreateTable must fail.
+    """
+    config = alternator_config | {'group0_raft_op_timeout_in_ms': 600_000}
+    servers = await manager.servers_add(3, config=config, auto_rack_dc='dc1')
+    alternator = get_alternator(servers[0].ip_addr)
+
+    async def create_table_count():
+        metrics = await manager.metrics.query(servers[0].ip_addr)
+        return metrics.get('scylla_alternator_operation', {'op': 'CreateTable'}) or 0
+
+    async def create_table_started():
+        return await create_table_count() > before or None
+
+    # Stop the other two nodes, so that group0 has no quorum.
+    await asyncio.gather(*(manager.server_stop_gracefully(s.server_id) for s in servers[1:]))
+
+    # Start a CreateTable, and wait until the node counts it.
+    before = await create_table_count()
+    create = asyncio.create_task(asyncio.to_thread(alternator.meta.client.create_table,
+        TableName=unique_table_name(), BillingMode='PAY_PER_REQUEST',
+        KeySchema=[{'AttributeName': 'p', 'KeyType': 'HASH'}],
+        AttributeDefinitions=[{'AttributeName': 'p', 'AttributeType': 'N'}]))
+    await wait_for(create_table_started, time.time() + 60)
+
+    # Without a quorum, the request waits in group0 for the group0 timeout.
+    await asyncio.sleep(1)
+    assert not create.done()
+
+    # The stop must not wait for the group0 timeout.
+    await manager.server_stop_gracefully(servers[0].server_id, timeout=120)
+    try:
+        await create
+        pytest.fail("CreateTable succeeded without a group0 quorum")
+    except ClientError as e:
+        assert e.response['Error']['Code'] == 'InternalServerError'
+    except (botocore.exceptions.ConnectionError, botocore.exceptions.HTTPClientError):
+        pass  # The server can close the connection before it sends the reply.
 
 async def nodes_with_data(manager, ks, cf, host):
     """Retrieves a set of node uuids which contain *any* data for the given
@@ -2121,45 +2162,95 @@ async def test_alternator_mtls_and_plain_http(manager: ScyllaClusterManager, tmp
         alternator_bad.meta.client.list_tables()
 
 
-# The Alternator S3 export feature stores its metadata in tables under the
-# replicated system_distributed keyspace. Like the rest of that keyspace, these
-# tables are created by system_distributed_keyspace::start() on every cluster,
-# whether or not Alternator is enabled. Verify that they are created on every
-# node of a multi-node cluster and each node sees other nodes' data.
-# The test will write one row per node
-# into each table and run SELECT from every node to verify that all rows are visible.
+# The Alternator S3 export and import features store their metadata in tables
+# under the replicated system_distributed keyspace. Like the rest of that
+# keyspace, these tables are created by system_distributed_keyspace::start() on
+# every cluster, whether or not Alternator is enabled. Verify that they are
+# created on every node of a multi-node cluster and each node sees other nodes' data.
+# The test writes one row per node into each table and runs SELECT from every
+# node to verify that all rows are visible.
 # Writes and reads use QUORUM so that, on the RF=3 system_distributed keyspace, every read is
 # guaranteed to observe every write.
-async def test_export_to_s3_system_tables_readable_on_all_nodes(manager: ScyllaClusterManager):
-    # Each entry holds a table name, the name of its primary key column, and a
-    # pattern used to build a key value unique to each node ("%s" is replaced
-    # by the node's index).
+async def test_s3_system_tables_readable_on_all_nodes(manager: ScyllaClusterManager):
+    # Each entry holds a table name, the name of its primary key column, a pattern
+    # used to build a key value unique to each node ("%s" is replaced by the
+    # node's index), and the default TTL of the table.
     table_name_primary_key_primary_value_pattern_list = [
-        ('alternator_export_to_s3_exports', 'export_arn', 'export-%s'),
-        ('alternator_export_to_s3_client_tokens', 'client_token', 'token-%s'),
+        ('alternator_export_to_s3_exports', 'export_arn', 'export-%s', 0),
+        ('alternator_export_to_s3_client_tokens', 'client_token', 'token-%s', 8 * 3600),
+        ('alternator_import_from_s3_imports', 'import_arn', 'import-%s', 0),
+        ('alternator_import_from_s3_client_tokens', 'client_token', 'token-%s', 8 * 3600),
     ]
 
-    servers = await manager.servers_add(3, config=alternator_config, auto_rack_dc='dc1')
+    servers = await manager.servers_add(3, auto_rack_dc='dc1')
     cql, hosts = await manager.get_ready_cql(servers)
 
     # Each node inserts one distinct row into each table.
     for i, host in enumerate(hosts):
-        for table, key, key_value_pattern in table_name_primary_key_primary_value_pattern_list:
+        for table, key, key_value_pattern, _ in table_name_primary_key_primary_value_pattern_list:
             await cql.run_async(SimpleStatement(f"INSERT INTO system_distributed.{table} ({key}) VALUES ('{key_value_pattern % i}')",
                                                 consistency_level=ConsistencyLevel.QUORUM),
                                 host=host)
 
-    # Every node must now see all the rows written by all nodes.
-    expected_count = len(hosts)
-    for host in hosts:
-        for table, key, key_value_pattern in table_name_primary_key_primary_value_pattern_list:
-            keys = set()
-            expected_keys = {key_value_pattern % i for i in range(expected_count)}
+    # Every node must now see all the rows written by all nodes, and the default TTL of each table.
+    for table, key, key_value_pattern, default_ttl in table_name_primary_key_primary_value_pattern_list:
+        expected_keys = {key_value_pattern % i for i in range(len(hosts))}
+        for host in hosts:
             rows = await cql.run_async(
                 SimpleStatement(f"SELECT {key} FROM system_distributed.{table} WHERE {key} IN {tuple(expected_keys)}",
                                 consistency_level=ConsistencyLevel.QUORUM),
                 host=host)
-            for row in rows:
-                keys.add(row[0])
+            keys = {row[0] for row in rows}
             assert keys == expected_keys, \
                 f"node {host} sees {keys} in {table}, expected {expected_keys}"
+            [schema] = await cql.run_async("SELECT default_time_to_live FROM system_schema.tables"
+                f" WHERE keyspace_name = 'system_distributed' AND table_name = '{table}'", host=host)
+            assert schema.default_time_to_live == default_ttl, f"node {host}: {table} has {schema}"
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_alternator_ttl_expiration_during_drain(manager: ScyllaClusterManager, storage_config: FeatureConfig):
+    """The Alternator TTL expiration service is stopped only after drain, so
+       an expiration delete can reach a table after drain has flushed it. On
+       object storage the table is then flushed again when it is closed, with
+       no sstables registry to record the sstable, and the node aborts
+       (SCYLLADB-4366). The delete must be rejected instead.
+    """
+    # Alternator tables cannot be on object storage yet: with the mixed-storage
+    # guardrail on, CreateTable refuses an object-storage keyspace.
+    cfg = storage_config.get_cluster_cfg(alternator_config | {'restrict_mixed_storage_clusters': 'false'})
+    [server] = await manager.servers_add(1, config=cfg)
+    table_name = f'ttl_drain_{int(time.time() * 1000)}'
+    # Alternator puts the table in an existing keyspace of the expected name,
+    # which is how the test places it on the storage under test.
+    cql = manager.get_cql()
+    await cql.run_async(storage_config.get_keyspace_opts(
+        f"CREATE KEYSPACE alternator_{table_name} WITH replication = "
+        "{'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1}"))
+
+    alternator = get_alternator(server.ip_addr)
+    table = alternator.create_table(TableName=table_name,
+                                    BillingMode='PAY_PER_REQUEST',
+                                    KeySchema=[{'AttributeName': 'p', 'KeyType': 'HASH'}],
+                                    AttributeDefinitions=[{'AttributeName': 'p', 'AttributeType': 'N'}])
+    await manager.api.enable_injection(server.ip_addr, 'alternator_ttl_before_expire_item', one_shot=False,
+                                       parameters={'cf_name': table_name})
+    table.meta.client.update_time_to_live(TableName=table_name,
+                                          TimeToLiveSpecification={'AttributeName': 'expiration', 'Enabled': True})
+    table.put_item(Item={'p': 1, 'expiration': int(time.time()) - 60})
+    await manager.api.wait_for_injection_enter(server.ip_addr, 'alternator_ttl_before_expire_item')
+
+    await manager.api.enable_injection(server.ip_addr, 'database_drain_after_user_flush', one_shot=False)
+    stop_task = asyncio.create_task(manager.server_stop_gracefully(server.server_id))
+    await manager.api.wait_for_injection_enter(server.ip_addr, 'database_drain_after_user_flush')
+    await manager.api.message_injection(server.ip_addr, 'alternator_ttl_before_expire_item')
+    await manager.api.message_injection(server.ip_addr, 'database_drain_after_user_flush')
+    await stop_task
+
+    # The rejected delete leaves the item in place, so the restarted node's
+    # TTL scanner has to expire it again.
+    await manager.server_start(server.server_id)
+    table = get_alternator(server.ip_addr).Table(table_name)
+    async def item_expired():
+        return True if 'Item' not in table.get_item(Key={'p': 1}, ConsistentRead=True) else None
+    assert await wait_for(item_expired, time.time() + 60)

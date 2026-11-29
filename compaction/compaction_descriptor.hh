@@ -19,6 +19,8 @@
 #include "enum_set.hh"
 #include "mutation_writer/token_group_based_splitting_writer.hh"
 #include "utils/chunked_vector.hh"
+#include "tombstone_gc.hh"
+#include "schema/schema_fwd.hh"
 
 namespace compaction {
 
@@ -120,6 +122,19 @@ public:
         // Drop sstables that cannot be fixed.
         // Only applies to segregate-mode.
         drop_unfixable_sstables drop_unfixable = drop_unfixable_sstables::no;
+
+        using update_scrub_time = bool_class<class update_scrub_time_tag>;
+        // May update the scrub time by rewriting the scylla-metadata component.
+        // Only applies to validate-mode.
+        // Can only be used if sstables have the Scylla component.
+        update_scrub_time update_timestamp = update_scrub_time::no;
+
+        using is_automatic_scrub = bool_class<class is_automatic_scrub_tag>;
+        // Marks the scrub as being run by an automatic, background process
+        // rather than on behalf of an explicit user request.
+        // Currently, ignored by all modes other than validate, where it
+        // reduces the level of the logged messages.
+        is_automatic_scrub is_automatic = is_automatic_scrub::no;
     };
     struct reshard {
         // If set, resharding compaction will apply the owned_ranges to segregate sstables in vnode boundaries.
@@ -171,8 +186,8 @@ public:
         return compaction_type_options(upgrade{});
     }
 
-    static compaction_type_options make_scrub(scrub::mode mode, scrub::quarantine_invalid_sstables quarantine_sstables = scrub::quarantine_invalid_sstables::yes, scrub::drop_unfixable_sstables drop_unfixable_sstables = scrub::drop_unfixable_sstables::no) {
-        return compaction_type_options(scrub{.operation_mode = mode, .quarantine_sstables = quarantine_sstables, .drop_unfixable = drop_unfixable_sstables});
+    static compaction_type_options make_scrub(scrub::mode mode, scrub::quarantine_invalid_sstables quarantine_sstables = scrub::quarantine_invalid_sstables::yes, scrub::drop_unfixable_sstables drop_unfixable_sstables = scrub::drop_unfixable_sstables::no, scrub::update_scrub_time update_timestamp = scrub::update_scrub_time::no, scrub::is_automatic_scrub is_automatic = scrub::is_automatic_scrub::no) {
+        return compaction_type_options(scrub{.operation_mode = mode, .quarantine_sstables = quarantine_sstables, .drop_unfixable = drop_unfixable_sstables, .update_timestamp = update_timestamp, .is_automatic = is_automatic});
     }
 
     static compaction_type_options make_component_rewrite(component_type component, std::function<void(sstables::sstable&)> modifier, sstables::update_sstable_id update_id = sstables::update_sstable_id::yes) {
@@ -242,6 +257,30 @@ struct compaction_descriptor {
     // log, there is currently no way to check if the key exists; only the minimum
     // timestamp comparison, similar to memtables, is performed.
     bool gc_check_only_compacting_sstables = false;
+
+    // If set to true, gc will not check the memtables to collect tombstones, see
+    // compaction_group_view::skip_memtable_for_tombstone_gc(). It is up to the caller to set
+    // it, from the same view of the table its sstable set for tombstone gc was selected with,
+    // so the two cannot disagree if the table's tombstone_gc mode changes in the meantime.
+    bool skip_memtable_for_tombstone_gc = false;
+
+    // The schema the compaction runs with, the table's current one if null. A caller that sets
+    // skip_memtable_for_tombstone_gc has to set it from the same view of the table too: gc_before
+    // is decided by the schema's tombstone_gc mode, so a compaction which picks up a schema with
+    // another mode would purge tombstones without consulting the data that mode requires it to.
+    schema_ptr schema;
+
+    // The gc state the compaction decides tombstone collection with. It is up to the caller to
+    // provide it, usually the table's (compaction_group_view::get_tombstone_gc_state()); the
+    // default collects no tombstones.
+    //
+    // A compaction that ignores some of the data outside the compacting sstables -- because of
+    // gc_check_only_compacting_sstables or skip_memtable_for_tombstone_gc -- is given a snapshot,
+    // taken before all_sstables_snapshot. Ignoring that data is only safe for tombstones that were
+    // already GC-eligible when the snapshot was taken. With a live gc state, a repair completing
+    // mid-compaction could make more tombstones GC-eligible, including ones that shadow data the
+    // compaction ignores.
+    tombstone_gc_state gc_state = tombstone_gc_state::no_gc();
 
     compaction_descriptor() = default;
 

@@ -202,7 +202,7 @@ std::string_view to_string(compaction_type_options::scrub::quarantine_mode quara
 
 static max_purgeable get_max_purgeable_timestamp(const compaction_group_view& table_s, sstables::sstable_set::incremental_selector& selector,
         const std::unordered_set<sstables::shared_sstable>& compacting_set, const dht::decorated_key& dk, uint64_t& bloom_filter_checks,
-        const api::timestamp_type compacting_max_timestamp, const bool gc_check_only_compacting_sstables, const is_shadowable is_shadowable) {
+        const api::timestamp_type compacting_max_timestamp, const bool gc_check_only_compacting_sstables, const bool skip_memtable, const is_shadowable is_shadowable) {
     if (!table_s.tombstone_gc_enabled()) [[unlikely]] {
         clogger.trace("get_max_purgeable_timestamp {}.{}: tombstone_gc_enabled=false, returning min_timestamp",
                 table_s.schema()->ks_name(), table_s.schema()->cf_name());
@@ -243,7 +243,7 @@ static max_purgeable get_max_purgeable_timestamp(const compaction_group_view& ta
     // and if the memtable also contains the key we're calculating max purgeable timestamp for.
     // First condition helps to not penalize the common scenario where memtable only contains
     // newer data.
-    if (!table_s.skip_memtable_for_tombstone_gc() && memtable_min_timestamp <= compacting_max_timestamp && table_s.memtable_has_key(dk)) {
+    if (!skip_memtable && memtable_min_timestamp <= compacting_max_timestamp && table_s.memtable_has_key(dk)) {
         timestamp = memtable_min_timestamp;
         source = max_purgeable::timestamp_source::memtable_possibly_shadowing_data;
     }
@@ -605,6 +605,8 @@ protected:
     std::vector<sstables::shared_sstable> _used_garbage_collected_sstables;
     utils::observable<> _stop_request_observable;
     tombstone_gc_state _tombstone_gc_state;
+    // See compaction_descriptor::skip_memtable_for_tombstone_gc.
+    const bool _skip_memtable_for_tombstone_gc = false;
     int64_t _output_repaired_at = 0;
 private:
     // Keeps track of monitors for input sstable.
@@ -639,7 +641,7 @@ protected:
         : _cdata(init_compaction_data(cdata, descriptor))
         , _table_s(table_s)
         , _sstable_creator(std::move(descriptor.creator))
-        , _schema(_table_s.schema())
+        , _schema(descriptor.schema ? std::move(descriptor.schema) : _table_s.schema())
         , _permit(_table_s.make_compaction_reader_permit())
         , _sstables(std::move(descriptor.sstables))
         , _type(descriptor.options.type())
@@ -654,7 +656,8 @@ protected:
         , _owned_ranges(std::move(descriptor.owned_ranges))
         , _sharder(descriptor.sharder)
         , _owned_ranges_checker(_owned_ranges ? std::optional<dht::incremental_owned_ranges_checker>(*_owned_ranges) : std::nullopt)
-        , _tombstone_gc_state(_table_s.get_tombstone_gc_state())
+        , _tombstone_gc_state(descriptor.gc_state)
+        , _skip_memtable_for_tombstone_gc(descriptor.skip_memtable_for_tombstone_gc)
         , _progress_monitor(progress_monitor)
     {
         if (descriptor.gc_check_only_compacting_sstables) {
@@ -1059,7 +1062,8 @@ private:
             return can_never_purge;
         }
         return [this] (const dht::decorated_key& dk, is_shadowable is_shadowable) {
-            return get_max_purgeable_timestamp(_table_s, *_selector, _compacting_for_max_purgeable_func, dk, _bloom_filter_checks, _compacting_max_timestamp, !_tombstone_gc_state.is_commitlog_check_enabled(), is_shadowable);
+            return get_max_purgeable_timestamp(_table_s, *_selector, _compacting_for_max_purgeable_func, dk, _bloom_filter_checks, _compacting_max_timestamp, !_tombstone_gc_state.is_commitlog_check_enabled(),
+                    _skip_memtable_for_tombstone_gc, is_shadowable);
         };
     }
 
@@ -1384,12 +1388,12 @@ private:
         // all overlapping input sstables have been exhausted.
         auto gc_not_exhausted = [this] (const sstables::shared_sstable& gc_sst) {
             auto gc_range = ::wrapping_interval<dht::token>::make(
-                gc_sst->get_first_decorated_key()._token,
-                gc_sst->get_last_decorated_key()._token);
+                gc_sst->get_first_decorated_key().token(),
+                gc_sst->get_last_decorated_key().token());
             for (const auto& input_sst : _sstables) {
                 auto input_range = ::wrapping_interval<dht::token>::make(
-                    input_sst->get_first_decorated_key()._token,
-                    input_sst->get_last_decorated_key()._token);
+                    input_sst->get_first_decorated_key().token(),
+                    input_sst->get_last_decorated_key().token());
                 if (gc_range.overlaps(input_range, dht::token_comparator())) {
                     return true; // overlaps with a remaining input sstable, not exhausted yet
                 }
@@ -1637,10 +1641,14 @@ private:
         compaction_type_options::scrub::drop_unfixable_sstables _drop_unfixable_sstables;
 
     private:
+        [[noreturn]] void throw_invalid_sstable_compaction_aborted_exception(sstring ks, sstring cf, sstring reason) {
+            throw scrub_compaction_aborted_exception{std::move(ks), std::move(cf), std::move(reason)};
+        }
+
         void maybe_abort_scrub(std::function<void()> report_error) {
             if (_scrub_mode == compaction_type_options::scrub::mode::abort) {
                 report_error();
-                throw compaction_aborted_exception(_schema->ks_name(), _schema->cf_name(), "scrub compaction found invalid data");
+                throw_invalid_sstable_compaction_aborted_exception(_schema->ks_name(), _schema->cf_name(), "scrub compaction found invalid data");
             }
             ++_validation_errors;
         }
@@ -1752,7 +1760,7 @@ private:
             bool should_abort = _scrub_mode == compaction_type_options::scrub::mode::abort ||
                     (_scrub_mode == compaction_type_options::scrub::mode::segregate && !_drop_unfixable_sstables);
             if (should_abort) {
-                throw compaction_aborted_exception(
+                throw_invalid_sstable_compaction_aborted_exception(
                         _schema->ks_name(),
                         _schema->cf_name(),
                         format("scrub compaction failed due to unrecoverable error: {:t}", e));
@@ -2213,10 +2221,7 @@ static uint64_t total_bytes_on_disk(const std::vector<sstables::shared_sstable>&
     return std::ranges::fold_left(sstables | std::views::transform(std::mem_fn(&sstables::sstable::bytes_on_disk)), uint64_t(0), std::plus{});
 }
 
-// For compactions bypassing the `compaction` class, like scrub in validate
-// mode or component rewrite. Must be called before the input sstables are
-// replaced or moved.
-static compaction_result initialize_compaction_result(const compaction_descriptor& descriptor) {
+compaction_result initialize_compaction_result(const compaction_descriptor& descriptor) {
     return compaction_result {
         .shard_id = this_shard_id(),
         .type = descriptor.options.type(),
@@ -2228,15 +2233,57 @@ static compaction_result initialize_compaction_result(const compaction_descripto
     };
 }
 
-// For compactions bypassing the `compaction` class.
-// `bloom_filter_checks`, `reader_statistics` and `tombstone_purge_stats` are
-// default initialized, as neither scrub validate nor component rewrite would
-// populate them.
-static compaction_result finalize_compaction_result(compaction_result result) {
+compaction_result finalize_compaction_result(compaction_result result) {
     result.sstables_out = extract_basic_info_from_sstables(result.new_sstables);
     result.stats.end_size = total_bytes_on_disk(result.new_sstables);
     result.stats.ended_at = db_clock::now();
     return result;
+}
+
+static future<std::vector<sstables::shared_sstable>> maybe_rewrite_with_updated_scrub_time(compaction_descriptor descriptor, compaction_group_view& table_s) {
+    auto creator = [&table_s] (sstables::shared_sstable sst) {
+        return table_s.make_sstable(sst->state(), sst->get_version());
+    };
+    auto modifier = [] (sstables::sstable& sst) {
+        sst.set_scrub_time(db_clock::now());
+    };
+
+    std::vector<sstables::shared_sstable> new_sstables;
+
+    for (auto& sst : descriptor.sstables) {
+        // Automatic scrub only uses scrub in validate mode for sstables with
+        // a Scylla component.
+        // Nothing else currently may update the scrub time when using
+        // scrub in validate mode.
+        if (!sst->has_scylla_component()) {
+            clogger.warn("Cannot rewrite {} with updated scrub time, missing scylla-metadata component", sst);
+            continue;
+        }
+
+        std::exception_ptr ex;
+        try {
+            auto rewritten = co_await sst->link_with_rewritten_component(creator, component_type::Scylla, modifier, sstables::update_sstable_id::no);
+            new_sstables.push_back(std::move(rewritten));
+        } catch (...) {
+            ex = std::current_exception();
+        }
+
+        if (ex) [[unlikely]] {
+            for (auto sst : new_sstables) {
+                co_await sst->unlink();
+            }
+            std::rethrow_exception(ex);
+        }
+    }
+
+    co_await seastar::async( [descriptor = std::move(descriptor), &new_sstables] mutable {
+        auto replaced = std::move(descriptor.sstables)
+                | std::views::filter(std::mem_fn(&sstables::sstable::has_scylla_component))
+                | std::ranges::to<std::vector>();
+        descriptor.replacer({std::move(replaced), new_sstables});
+    });
+
+    co_return new_sstables;
 }
 
 static future<compaction_result> scrub_sstables_validate_mode(compaction_descriptor descriptor, compaction_data& cdata, compaction_group_view& table_s, sstables::read_monitor_generator& monitor_generator) {
@@ -2247,8 +2294,11 @@ static future<compaction_result> scrub_sstables_validate_mode(compaction_descrip
     uint64_t validation_errors = 0;
     cdata.compaction_size = std::ranges::fold_left(descriptor.sstables | std::views::transform([] (auto& sst) { return sst->data_size(); }), int64_t(0), std::plus{});
 
+    const auto& options = descriptor.options.as<compaction_type_options::scrub>();
+    auto logger_level = options.is_automatic ? log_level::debug : log_level::info;
+
     for (const auto& sst : descriptor.sstables) {
-        clogger.info("Scrubbing in validate mode {}", sst->get_filename());
+        clogger.log(logger_level, "Scrubbing in validate mode {}", sst->get_filename());
 
         validation_errors += co_await sst->validate(permit, cdata.abort, [&schema] (sstring what) {
             scrub_compaction::report_validation_error(compaction_type::Scrub, *schema, what);
@@ -2259,11 +2309,12 @@ static future<compaction_result> scrub_sstables_validate_mode(compaction_descrip
             throw compaction_stopped_exception(schema->ks_name(), schema->cf_name(), cdata.stop_requested);
         }
 
-        clogger.info("Finished scrubbing in validate mode {} - sstable is {}", sst->get_filename(), validation_errors == 0 ? "valid" : "invalid");
+        clogger.log(validation_errors ? log_level::warn : logger_level, "Finished scrubbing in validate mode {} - sstable is {}", sst->get_filename(), validation_errors == 0 ? "valid" : "invalid");
     }
 
-    using scrub = compaction_type_options::scrub;
-    if (validation_errors != 0 && descriptor.options.as<scrub>().quarantine_sstables == scrub::quarantine_invalid_sstables::yes) {
+    if (validation_errors == 0 && options.update_timestamp) {
+        result.new_sstables = co_await maybe_rewrite_with_updated_scrub_time(std::move(descriptor), table_s);
+    } else if (validation_errors != 0 && options.quarantine_sstables) {
         for (auto& sst : descriptor.sstables) {
             try {
                 co_await sst->change_state(sstables::sstable_state::quarantine);
@@ -2280,7 +2331,7 @@ static future<compaction_result> scrub_sstables_validate_mode(compaction_descrip
 future<compaction_result> scrub_sstables_validate_mode(compaction_descriptor descriptor, compaction_data& cdata, compaction_group_view& table_s, compaction_progress_monitor& progress_monitor) {
     progress_monitor.set_generator(std::make_unique<compaction_read_monitor_generator>(table_s, use_backlog_tracker::no));
     auto d = defer([&] noexcept { progress_monitor.reset_generator(); });
-    auto res = co_await scrub_sstables_validate_mode(descriptor, cdata, table_s, *progress_monitor._generator);
+    auto res = co_await scrub_sstables_validate_mode(std::move(descriptor), cdata, table_s, *progress_monitor._generator);
     co_return res;
 }
 

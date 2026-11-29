@@ -14,10 +14,12 @@ from test.pylib.scylla_cluster_manager import ScyllaClusterManager
 from test.pylib.repair import create_table_insert_data_for_repair
 from test.pylib.rest_client import read_barrier
 from test.pylib.scylla_cluster import ReplaceConfig
+from test.pylib.skip_types import skip_env
 from test.pylib.tablets import get_tablet_replica, get_all_tablet_replicas
 from test.pylib.util import unique_name, wait_for, wait_for_first_completed
 from test.cluster.util import wait_for_cql_and_get_hosts, create_new_test_keyspace, new_test_keyspace, reconnect_driver, \
-    get_topology_coordinator, parse_replication_options, get_replication, get_replica_count, get_current_group0_config
+    get_topology_coordinator, parse_replication_options, get_replication, get_replica_count, get_current_group0_config, \
+    FeatureConfig
 from contextlib import nullcontext as does_not_raise
 import time
 import pytest
@@ -440,57 +442,52 @@ async def test_arbitrary_multi_rf_change_fails(manager: ScyllaClusterManager):
     cql = manager.get_cql()
 
     err_msg = "Only one DC's RF can be changed at a time and not by more than 1"
+    nts = "'class': 'NetworkTopologyStrategy'"
 
-    # RF change by more than 1 in a single DC (1->3)
-    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 1}") as ks:
+    # DDL waits for schema agreement: create one keyspace per starting RF, reuse it
+    # for all rejected ALTERs and never drop it (private cluster).
+    async def create_ks(rf):
+        return await create_new_test_keyspace(cql, f"WITH replication = {{{nts}, {rf}}}")
+
+    async def alter_fails(ks, rf):
         with pytest.raises(InvalidRequest, match=err_msg):
-            await cql.run_async(f"ALTER KEYSPACE {ks} WITH replication = {{'class': 'NetworkTopologyStrategy', 'dc1': 3}}")
+            await cql.run_async(f"ALTER KEYSPACE {ks} WITH replication = {{{nts}, {rf}}}")
+
+    # RF change by more than 1 in a single DC (1->3), and adding a DC while also changing RF in another DC
+    ks = await create_ks("'dc1': 1")
+    await alter_fails(ks, "'dc1': 3")
+    await alter_fails(ks, "'dc1': 2, 'dc2': 1")
 
     # RF change by more than 1 in a single DC (3->1)
-    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 3}") as ks:
-        with pytest.raises(InvalidRequest, match=err_msg):
-            await cql.run_async(f"ALTER KEYSPACE {ks} WITH replication = {{'class': 'NetworkTopologyStrategy', 'dc1': 1}}")
-
-    # Adding a DC while also changing RF in another DC
-    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 1}") as ks:
-        with pytest.raises(InvalidRequest, match=err_msg):
-            await cql.run_async(f"ALTER KEYSPACE {ks} WITH replication = {{'class': 'NetworkTopologyStrategy', 'dc1': 2, 'dc2': 1}}")
+    ks = await create_ks("'dc1': 3")
+    await alter_fails(ks, "'dc1': 1")
 
     # Removing a DC while also changing RF in another DC
-    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 2, 'dc2': 1}") as ks:
-        with pytest.raises(InvalidRequest, match=err_msg):
-            await cql.run_async(f"ALTER KEYSPACE {ks} WITH replication = {{'class': 'NetworkTopologyStrategy', 'dc1': 1, 'dc2': 0}}")
+    ks = await create_ks("'dc1': 2, 'dc2': 1")
+    await alter_fails(ks, "'dc1': 1, 'dc2': 0")
 
     # Adding one DC and removing another at the same time
-    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 1, 'dc2': 1}") as ks:
-        with pytest.raises(InvalidRequest, match=err_msg):
-            await cql.run_async(f"ALTER KEYSPACE {ks} WITH replication = {{'class': 'NetworkTopologyStrategy', 'dc1': 1, 'dc2': 0, 'dc3': 1}}")
+    ks = await create_ks("'dc1': 1, 'dc2': 1")
+    await alter_fails(ks, "'dc1': 1, 'dc2': 0, 'dc3': 1")
 
     # ---- Rack list variants ----
 
-    # RF change by more than 1 in a single DC using rack lists (1->3)
-    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': ['r1']}") as ks:
-        with pytest.raises(InvalidRequest, match=err_msg):
-            await cql.run_async(f"ALTER KEYSPACE {ks} WITH replication = {{'class': 'NetworkTopologyStrategy', 'dc1': ['r1', 'r2', 'r3']}}")
+    # RF change by more than 1 in a single DC using rack lists (1->3), and adding a DC while also changing RF in another DC
+    ks = await create_ks("'dc1': ['r1']")
+    await alter_fails(ks, "'dc1': ['r1', 'r2', 'r3']")
+    await alter_fails(ks, "'dc1': ['r1', 'r2'], 'dc2': ['r4']")
 
     # RF change by more than 1 in a single DC using rack lists (3->1)
-    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': ['r1', 'r2', 'r3']}") as ks:
-        with pytest.raises(InvalidRequest, match=err_msg):
-            await cql.run_async(f"ALTER KEYSPACE {ks} WITH replication = {{'class': 'NetworkTopologyStrategy', 'dc1': ['r1']}}")
-
-    # Adding a DC while also changing RF in another DC, using rack lists
-    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': ['r1']}") as ks:
-        with pytest.raises(InvalidRequest, match=err_msg):
-            await cql.run_async(f"ALTER KEYSPACE {ks} WITH replication = {{'class': 'NetworkTopologyStrategy', 'dc1': ['r1', 'r2'], 'dc2': ['r4']}}")
+    ks = await create_ks("'dc1': ['r1', 'r2', 'r3']")
+    await alter_fails(ks, "'dc1': ['r1']")
 
     # Removing a DC while also changing RF in another DC, using rack lists
-    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': ['r1', 'r2'], 'dc2': ['r4']}") as ks:
-        with pytest.raises(InvalidRequest, match=err_msg):
-            await cql.run_async(f"ALTER KEYSPACE {ks} WITH replication = {{'class': 'NetworkTopologyStrategy', 'dc1': ['r1'], 'dc2': 0}}")
+    ks = await create_ks("'dc1': ['r1', 'r2'], 'dc2': ['r4']")
+    await alter_fails(ks, "'dc1': ['r1'], 'dc2': 0")
 
     # Adding one DC and removing another at the same time (with rack lists)
-    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': ['r1'], 'dc2': ['r4']}") as ks:
-        await cql.run_async(f"ALTER KEYSPACE {ks} WITH replication = {{'class': 'NetworkTopologyStrategy', 'dc1': ['r1'], 'dc2': 0, 'dc3': ['r7']}}")
+    ks = await create_ks("'dc1': ['r1'], 'dc2': ['r4']")
+    await cql.run_async(f"ALTER KEYSPACE {ks} WITH replication = {{{nts}, 'dc1': ['r1'], 'dc2': 0, 'dc3': ['r7']}}")
 
 async def test_alter_tablets_rf_dc_drop(request: pytest.FixtureRequest, manager: ScyllaClusterManager) -> None:
     config = {"endpoint_snitch": "GossipingPropertyFileSnitch", "tablets_mode_for_new_keyspaces": "enabled"}
@@ -644,7 +641,12 @@ async def test_enforce_rack_list_option(request: pytest.FixtureRequest, manager:
         return repl
 
     injection = "create_with_numeric"
-    config = {"tablets_mode_for_new_keyspaces": "enabled", "error_injections_at_startup": [injection]}
+    config = {
+        "tablets_mode_for_new_keyspaces": "enabled",
+        "error_injections_at_startup": [injection],
+        # The RF change waits until every node has complete tablet load stats; the default 60s refresh dominates the runtime.
+        "tablet_load_stats_refresh_interval_in_seconds": 1,
+    }
 
     servers = await manager.servers_add(4, config=config, cmdline=['--smp=2'], property_file=[
         {'dc': 'dc1', 'rack': 'rack1a'},
@@ -1275,23 +1277,23 @@ async def test_failed_tablet_rebuild_is_retried(request: pytest.FixtureRequest, 
     log = await manager.server_open_log(coord_serv.server_id)
     mark = await log.mark()
 
-    await alter_keyspace("'dc1': ['rack1a', 'rack1b']")
+    # ALTER returns only after the topology goes idle, which the endless retries
+    # prevent while the injection is enabled. So don't await ALTERs until it's disabled.
+    alter1 = asyncio.create_task(alter_keyspace("'dc1': ['rack1a', 'rack1b']"))
 
     await log.wait_for('updating topology state: Retry failed tablet rebuilds', from_mark=mark)
 
-    failed = False
-    try:
-        await alter_keyspace("'dc1': ['rack1a', 'rack1b', 'rack1c']")
-    except Exception:
-        failed = True
-    assert failed
+    alter2 = asyncio.create_task(alter_keyspace("'dc1': ['rack1a', 'rack1b', 'rack1c']"))
+    await log.wait_for('Invalid state of a tablet', from_mark=mark)
 
+    mark1 = await log.mark()
     [await manager.api.disable_injection(s.ip_addr, injection) for s in servers]
 
-    log1 = await manager.server_open_log(coord_serv.server_id)
-    mark1 = await log1.mark()
+    await log.wait_for('No failed RF change rebuilds to retry', from_mark=mark1)
 
-    await log1.wait_for('No failed RF change rebuilds to retry', from_mark=mark1)
+    await alter1
+    with pytest.raises(InvalidRequest, match="Invalid state of a tablet"):
+        await alter2
 
     await manager.api.quiesce_topology(coord_serv.ip_addr)
 
@@ -1581,9 +1583,7 @@ async def test_read_of_pending_replica_during_migration(manager: ScyllaClusterMa
 # This test checks that --enable-tablets option and the TABLETS parameters of the CQL CREATE KEYSPACE
 # statement are mutually correct.
 @pytest.mark.parametrize("tablets_mode_for_new_keyspaces", ["enabled", "disabled", "enforced"])
-@pytest.mark.parametrize("cql_tablets_params", ["enabled", "disabled", None])
-@pytest.mark.parametrize("replication_strategy", ["NetworkTopologyStrategy", "SimpleStrategy", "EverywhereStrategy", "LocalStrategy"])
-async def test_keyspace_creation_cql_vs_config_sanity(manager: ScyllaClusterManager, tablets_mode_for_new_keyspaces, cql_tablets_params, replication_strategy):
+async def test_keyspace_creation_cql_vs_config_sanity(manager: ScyllaClusterManager, tablets_mode_for_new_keyspaces):
     cfg = {'tablets_mode_for_new_keyspaces': tablets_mode_for_new_keyspaces}
     server = await manager.server_add(config=cfg)
     cql = manager.get_cql()
@@ -1599,36 +1599,44 @@ async def test_keyspace_creation_cql_vs_config_sanity(manager: ScyllaClusterMana
          "EverywhereStrategy"      |  Error  |    OK    |  Error  |    OK    |  Error  |   Error  |
          "LocalStrategy"           |  Error  |    OK    |  Error  |    OK    |  Error  |   Error  |
     """
-    no_misconfiguration = (
-        (replication_strategy == "NetworkTopologyStrategy" and (tablets_mode_for_new_keyspaces != "enforced" or cql_tablets_params != "disabled"))
-        or (tablets_mode_for_new_keyspaces == "enabled" and cql_tablets_params == "disabled")
-        or (tablets_mode_for_new_keyspaces == "disabled" and cql_tablets_params != "enabled")
-    )
-    expect_tablets = (replication_strategy == "NetworkTopologyStrategy") and (
-        (tablets_mode_for_new_keyspaces == "enforced" and cql_tablets_params != "disabled")
-        or (tablets_mode_for_new_keyspaces == "enabled" and cql_tablets_params != "disabled")
-        or (tablets_mode_for_new_keyspaces == "disabled" and cql_tablets_params == "enabled")
-    )
+    # One server per mode: the cql_tablets_params x replication_strategy cases share it to save boots.
+    failures = []
+    for cql_tablets_params in ["enabled", "disabled", None]:
+        for replication_strategy in ["NetworkTopologyStrategy", "SimpleStrategy", "EverywhereStrategy", "LocalStrategy"]:
+            no_misconfiguration = (
+                (replication_strategy == "NetworkTopologyStrategy" and (tablets_mode_for_new_keyspaces != "enforced" or cql_tablets_params != "disabled"))
+                or (tablets_mode_for_new_keyspaces == "enabled" and cql_tablets_params == "disabled")
+                or (tablets_mode_for_new_keyspaces == "disabled" and cql_tablets_params != "enabled")
+            )
+            expect_tablets = (replication_strategy == "NetworkTopologyStrategy") and (
+                (tablets_mode_for_new_keyspaces == "enforced" and cql_tablets_params != "disabled")
+                or (tablets_mode_for_new_keyspaces == "enabled" and cql_tablets_params != "disabled")
+                or (tablets_mode_for_new_keyspaces == "disabled" and cql_tablets_params == "enabled")
+            )
 
-    if no_misconfiguration:
-        expectation = does_not_raise()
-    else:
-        expectation = pytest.raises(ConfigurationException)
+            if no_misconfiguration:
+                expectation = does_not_raise()
+            else:
+                expectation = pytest.raises(ConfigurationException)
 
-    with expectation:
-        tablets_opt = ""
-        if cql_tablets_params == "enabled":
-            tablets_opt = f"AND TABLETS = {{'enabled': true }}"
-        if cql_tablets_params == "disabled":
-            tablets_opt = f"AND TABLETS = {{'enabled': false }}"
+            tablets_opt = ""
+            if cql_tablets_params == "enabled":
+                tablets_opt = f"AND TABLETS = {{'enabled': true }}"
+            if cql_tablets_params == "disabled":
+                tablets_opt = f"AND TABLETS = {{'enabled': false }}"
 
-        ks = await create_new_test_keyspace(cql, f"WITH replication = {{'class': '{replication_strategy}', 'replication_factor': 1}} {tablets_opt}")
-        res = cql.execute(f"SELECT initial_tablets FROM system_schema.scylla_keyspaces WHERE keyspace_name = '{ks}'")
-        if expect_tablets:
-            assert res.one().initial_tablets == 0
-        else:
-            assert not res
-        await cql.run_async(f"drop keyspace {ks}")
+            try:
+                with expectation:
+                    ks = await create_new_test_keyspace(cql, f"WITH replication = {{'class': '{replication_strategy}', 'replication_factor': 1}} {tablets_opt}")
+                    res = cql.execute(f"SELECT initial_tablets FROM system_schema.scylla_keyspaces WHERE keyspace_name = '{ks}'")
+                    if expect_tablets:
+                        assert res.one().initial_tablets == 0
+                    else:
+                        assert not res
+                    await cql.run_async(f"drop keyspace {ks}")
+            except (Exception, pytest.fail.Exception) as e:  # pytest.raises signals a missing exception via Failed
+                failures.append(f"cql_tablets_params={cql_tablets_params}, replication_strategy={replication_strategy}: {e!r}")
+    assert not failures, "\n".join(failures)
 
 
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
@@ -3001,3 +3009,127 @@ async def test_rf_reduction_preserves_quorum_writes(manager: ScyllaClusterManage
             rows = await excl_cql.run_async(SimpleStatement(f"SELECT v FROM {ks}.t WHERE pk = 2", consistency_level=ConsistencyLevel.ONE))
             assert len(rows) == 1 and rows[0].v == 200, f"pk=2 should be present on {label}, got {rows}"
             logger.info(f"Confirmed: pk=2 is present on {label}")
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_shutdown_during_tablet_stream_seal(manager: ScyllaClusterManager, storage_config: FeatureConfig):
+    """
+    A node receiving a tablet migration seals the streamed sstable from a
+    fiber that nothing in shutdown waits for. Hold that seal before it updates
+    the sstables registry, stop the receiver, and release the seal once
+    system_keyspace shutdown has unplugged the registry. On object storage the
+    seal then needs the registry, so the node aborts unless drain waits for
+    in-flight streams.
+    """
+    if not storage_config.on_object_storage:
+        skip_env('the seal injection sits in the object-storage seal path')
+    cfg = storage_config.get_cluster_cfg()
+    servers = await manager.servers_add(2, config=cfg, property_file=[
+        {'dc': 'dc1', 'rack': 'r1'},
+        {'dc': 'dc1', 'rack': 'r2'}
+    ])
+    await manager.disable_tablet_balancing()
+    cql, _ = await manager.get_ready_cql(servers)
+    keyspace_opts = storage_config.get_keyspace_opts(
+        "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1}")
+    async with new_test_keyspace(manager, keyspace_opts) as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v int)")
+        await asyncio.gather(*[cql.run_async(f"INSERT INTO {ks}.test (pk, v) VALUES ({k}, {k})") for k in range(10)])
+
+        tablet_token = 0
+        src_host, src_shard = await get_tablet_replica(manager, servers[0], ks, 'test', tablet_token)
+        host_ids = [await manager.get_host_id(s.server_id) for s in servers]
+        dst = servers[1] if str(src_host) == host_ids[0] else servers[0]
+        dst_host = await manager.get_host_id(dst.server_id)
+        other = servers[0] if dst is servers[1] else servers[1]
+
+        injection = 'object_storage_seal_before_sealed_status'
+        await manager.api.enable_injection(dst.ip_addr, injection, one_shot=True)
+        migration_task = asyncio.create_task(
+            manager.api.move_tablet(other.ip_addr, ks, 'test', src_host, src_shard, dst_host, 0, tablet_token))
+        await manager.api.wait_for_injection_enter(dst.ip_addr, injection)
+
+        # Release the held seal once drain waits for the stream, or, if drain
+        # does not wait, once drain is over and the registry is unplugged.
+        dst_log = await manager.server_open_log(dst.server_id)
+        stop_mark = await dst_log.mark()
+        stop_task = asyncio.create_task(manager.server_stop_gracefully(dst.server_id))
+        await dst_log.wait_for('Waiting for .* in-flight streams|Shutting down local storage was successful',
+                               from_mark=stop_mark)
+        await manager.api.message_injection(dst.ip_addr, injection)
+        await stop_task
+
+        await manager.server_start(dst.server_id)
+        await asyncio.gather(migration_task, return_exceptions=True)
+        cql = await reconnect_driver(manager)
+        await wait_for_cql_and_get_hosts(cql, servers, time.time() + 60)
+        rows = await cql.run_async(f"SELECT pk, v FROM {ks}.test")
+        assert sorted((r.pk, r.v) for r in rows) == [(k, k) for k in range(10)]
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_shutdown_during_counter_update_on_pending_shard(manager: ScyllaClusterManager, storage_config: FeatureConfig):
+    """
+    During an intranode tablet migration a counter update is applied to the
+    pending shard too, while its counter locks are taken only on the read
+    shard. Hold the apply on the pending shard and release it after drain has
+    flushed the user tables. On object storage the late write is flushed
+    again at close with no sstables registry, and the node aborts, unless the
+    apply enters the pending shard's write phaser.
+    """
+    if not storage_config.on_object_storage:
+        skip_env('the late flush needs the sstables registry only on object storage')
+    cfg = storage_config.get_cluster_cfg()
+    servers = await manager.servers_add(2, config=cfg, property_file=[
+        {'dc': 'dc1', 'rack': 'r1'},
+        {'dc': 'dc1', 'rack': 'r2'}
+    ])
+    await manager.disable_tablet_balancing()
+    cql, hosts = await manager.get_ready_cql(servers)
+    keyspace_opts = storage_config.get_keyspace_opts(
+        "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1}")
+    async with new_test_keyspace(manager, keyspace_opts) as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c counter)")
+        await cql.run_async(f"UPDATE {ks}.test SET c = c + 1 WHERE pk = 0")
+
+        tablet_token = 0
+        replica_host, src_shard = await get_tablet_replica(manager, servers[0], ks, 'test', tablet_token)
+        host_ids = [await manager.get_host_id(s.server_id) for s in servers]
+        replica_idx = host_ids.index(str(replica_host))
+        replica, coordinator = servers[replica_idx], hosts[1 - replica_idx]
+        dst_shard = 1 - src_shard
+
+        await manager.api.enable_injection(replica.ip_addr, 'intranode_migration_streaming_wait', one_shot=True)
+        migration_task = asyncio.create_task(
+            manager.api.move_tablet(replica.ip_addr, ks, 'test', replica_host, src_shard, replica_host, dst_shard, tablet_token))
+        await manager.api.wait_for_injection_enter(replica.ip_addr, 'intranode_migration_streaming_wait')
+
+        # The update reaches the replica by RPC from the other node: shutdown
+        # waits for a CQL request served by the stopping node itself.
+        await manager.api.enable_injection(replica.ip_addr, 'apply_counter_update_wait', one_shot=True,
+                                           parameters={'shard': str(dst_shard)})
+        update_task = asyncio.ensure_future(cql.run_async(
+            SimpleStatement(f"UPDATE {ks}.test SET c = c + 1 WHERE pk = 0", consistency_level=ConsistencyLevel.ONE),
+            host=coordinator))
+        await manager.api.wait_for_injection_enter(replica.ip_addr, 'apply_counter_update_wait')
+
+        # The counter guard keeps the read shard's drain waiting for this
+        # update, so drain as a whole cannot pass its flush; release the apply
+        # once the pending shard alone has flushed.
+        replica_log = await manager.server_open_log(replica.server_id)
+        stop_mark = await replica_log.mark()
+        stop_task = asyncio.create_task(manager.server_stop_gracefully(replica.server_id))
+        await replica_log.wait_for(rf'\[shard {dst_shard}:[^]]*\] database - Flushed non-system tables', from_mark=stop_mark)
+        await manager.api.message_injection(replica.ip_addr, 'apply_counter_update_wait')
+        await manager.api.message_injection(replica.ip_addr, 'intranode_migration_streaming_wait')
+        await stop_task
+        # The update fails one way or another once its replica is gone.
+        await asyncio.gather(update_task, return_exceptions=True)
+
+        await manager.server_start(replica.server_id)
+        await asyncio.gather(migration_task, return_exceptions=True)
+        cql = await reconnect_driver(manager)
+        await wait_for_cql_and_get_hosts(cql, servers, time.time() + 60)
+        rows = await cql.run_async(f"SELECT c FROM {ks}.test WHERE pk = 0")
+        assert len(rows) == 1 and rows[0].c in (1, 2), f"unexpected counter value: {rows}"
+

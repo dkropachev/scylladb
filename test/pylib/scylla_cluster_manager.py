@@ -213,7 +213,6 @@ class ScyllaClusterManager:
         self.api: ScyllaRESTAPIClient = cluster.api
         self.metrics = ScyllaMetricsClient()
         self.thread_pool = ThreadPoolExecutor()
-        self.load_balancing_policy = RoundRobinPolicy()
 
         self.ccluster: CassandraCluster | None = None
         self.cql: CassandraSession | None = None
@@ -738,7 +737,7 @@ class ScyllaClusterManager:
                 port: int = 9042,
                 use_ssl: bool = False,
                 auth_provider: AuthProvider | None = None,
-                load_balancing_policy: LoadBalancingPolicy = RoundRobinPolicy(),
+                load_balancing_policy: LoadBalancingPolicy | None = None,
                 control_connection_fallback: bool = False,
                 queries_only_via_control_connection: bool = False) -> CassandraCluster:
         """Create a CQL Cluster connection object according to configuration.
@@ -749,6 +748,15 @@ class ScyllaClusterManager:
         the installed driver supports it.
         """
         assert hosts, "python driver connection needs at least one host to connect to"
+        ssl_context = None
+        if use_ssl:
+            # Test clusters use self-signed certificates.
+            ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ssl_context.check_hostname = False
+            ssl_context.verify_mode = ssl.CERT_NONE
+        # Policies own mutable host state, so each Cluster needs its own default.
+        if load_balancing_policy is None:
+            load_balancing_policy = RoundRobinPolicy()
         profile = ExecutionProfile(
             load_balancing_policy=load_balancing_policy,
             consistency_level=ConsistencyLevel.LOCAL_QUORUM,
@@ -784,7 +792,7 @@ class ScyllaClusterManager:
             # NOTE: No auth provider as auth keysppace has RF=1 and topology will take
             # down nodes, causing errors. If auth is needed in the future for topology
             # tests, they should bump up auth RF and run repair.
-            ssl_context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT) if use_ssl else None,
+            ssl_context=ssl_context,
             # The default timeouts should have been more than enough, but in some
             # extreme cases with a very slow debug build running on a slow or very busy
             # machine, they may not be. Observed tests reach 160 seconds. So it's
@@ -831,7 +839,6 @@ class ScyllaClusterManager:
             port=self.port,
             use_ssl=self.use_ssl,
             auth_provider=auth_provider if auth_provider else self.auth_provider,
-            load_balancing_policy=self.load_balancing_policy,
             control_connection_fallback=control_connection_fallback,
         )
         self.cql = self.ccluster.connect()
@@ -854,12 +861,13 @@ class ScyllaClusterManager:
         assert self.cql
         return self.cql
 
-    async def get_ready_cql(self, servers: list[ServerInfo]) -> tuple[CassandraSession, list[Host]]:
+    async def get_ready_cql(self, servers: list[ServerInfo], timeout: float = 60,
+                            see_others_interval: float = 45.) -> tuple[CassandraSession, list[Host]]:
         """Precondition: driver is connected."""
 
         cql = self.get_cql()
-        await self.servers_see_each_other(servers)
-        hosts = await wait_for_cql_and_get_hosts(cql, servers, time() + 60)
+        await self.servers_see_each_other(servers, interval=see_others_interval)
+        hosts = await wait_for_cql_and_get_hosts(cql, servers, time() + timeout)
         return cql, hosts
 
     async def get_cql_exclusive(self,

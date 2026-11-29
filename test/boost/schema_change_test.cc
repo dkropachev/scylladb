@@ -33,6 +33,8 @@
 #include "test/lib/exception_utils.hh"
 #include "test/lib/log.hh"
 #include "test/lib/test_utils.hh"
+#include "service/raft/raft_group0_client.hh"
+#include "replica/database.hh"
 
 BOOST_AUTO_TEST_SUITE(schema_change_test)
 
@@ -600,9 +602,11 @@ SEASTAR_TEST_CASE(test_statement_prepared_before_table_recreation_is_rejected) {
         auto& qp = e.local_qp();
 
         auto select_stmt = qp.get_statement("select * from ks.tbl where pk = 0;",
-                qs.get_client_state(), cql3::internal_dialect())->statement;
+                qs.get_client_state(), cql3::internal_dialect(),
+                cql3::query_processor::prepared_for_driver::no)->statement;
         auto insert_stmt = qp.get_statement("insert into ks.tbl (pk, v) values (0, 0);",
-                qs.get_client_state(), cql3::internal_dialect())->statement;
+                qs.get_client_state(), cql3::internal_dialect(),
+                cql3::query_processor::prepared_for_driver::no)->statement;
 
         e.execute_cql("drop table ks.tbl;").get();
         e.execute_cql("create table ks.tbl (pk int primary key, v int);").get();

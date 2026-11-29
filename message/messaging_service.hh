@@ -223,8 +223,9 @@ enum class messaging_verb : int32_t {
     BACKUP_SNAPSHOT_SSTABLES = 93,
     WAIT_FOR_SNAPSHOT_TRANSFER = 94,
     SYNC_RAFT_GROUP_CONFIG = 95,
+    TRUNCATE_STRONGLY_CONSISTENT_TABLET = 96,
 
-    LAST = 96,
+    LAST = 97,
 };
 
 } // namespace netw
@@ -414,6 +415,12 @@ public:
     locator::host_id host_id() const noexcept {
         return _cfg.id;
     }
+
+    // The largest serialized message this node admits: rpc charges a request
+    // estimate_request_size() bytes against its memory limit, so a bigger one can never
+    // be sent or received. Callers which build one message out of many pieces use it to
+    // decide how much to put in.
+    size_t max_admissible_message_size() const noexcept;
 
     future<> shutdown();
     future<> stop();

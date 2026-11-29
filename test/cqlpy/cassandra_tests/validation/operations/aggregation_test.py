@@ -455,7 +455,6 @@ def testReversedType(cql, test_keyspace):
         assert_rows(execute(cql, table, "SELECT max(c), min(c), avg(c) FROM %s WHERE a = 1 AND b > 1"), row(9, 7, 8))
 
 # Reproduces SCYLLADB-5141 (snake_case names of native functions).
-@pytest.mark.xfail(reason="SCYLLADB-5141")
 def testNestedFunctions(cql, test_keyspace):
     with create_table(cql, test_keyspace, "(a int primary key, b timeuuid, c double, d double)") as table:
         with create_function(cql, test_keyspace, "(magnitude double, sign double) " +
@@ -1131,7 +1130,7 @@ def testAggregatesReferencedInAggregates(cql, cassandra_bug):
 # Reproduces SCYLLADB-5158 (CREATE AGGREGATE should reject a RETURNS NULL ON
 # NULL INPUT state function without INITCOND) and #24344 (such a state
 # function called with null should leave the state unchanged).
-@pytest.mark.xfail(reason="SCYLLADB-5158, #24344")
+@pytest.mark.xfail(reason="#24344")
 def testCalledOnNullInput(cql):
     with create_keyspace(cql, REPLICATION) as ks:
         fStateNonNull = createFunction(cql, ks,
@@ -1467,9 +1466,8 @@ def testFunctionWithFrozenMapType(cql):
         assert_invalid_message(cql, table, "Argument 'frozen<map<int, int>>' cannot be frozen; remove frozen<> modifier from 'frozen<map<int, int>>'",
                              "DROP AGGREGATE " + ks + "." + unique_name() + " (frozen<map<int, int>>);")
 
-# Reproduces SCYLLADB-5164 (a Lua function can't return a tuple with null
+# Reproduces SCYLLADB-5164 (a Lua function couldn't return a tuple with null
 # components)
-@pytest.mark.xfail(reason="SCYLLADB-5164")
 def testFunctionWithFrozenTupleType(cql):
     with create_keyspace(cql, REPLICATION) as ks, create_table(cql, ks, "(a int PRIMARY KEY, b frozen<tuple<int, int>>)") as table:
         execute(cql, table, "CREATE INDEX ON %s (b)")
@@ -1857,14 +1855,17 @@ def testSumPrecision(cql, test_keyspace):
 # is enabled (as in our test setup), CREATE AGGREGATE with a non-existent
 # SFUNC or FINALFUNC fails with a NoSuchElementException server error,
 # instead of an InvalidRequest. This is CASSANDRA-21734.
-# Reproduces SCYLLADB-5165 (function names with '/', '[' or ']' should be
-# rejected)
-@pytest.mark.xfail(reason="SCYLLADB-5165")
+# Reproduces SCYLLADB-5165 (function names with '/' should be rejected)
 def testRejectInvalidAggregateNamesOnCreation(cql, cassandra_bug):
     with create_keyspace(cql, REPLICATION) as KEYSPACE_PER_TEST:
         for funcName in ["my/fancy/aggregate", "my_other[fancy]aggregate"]:
-            assert_invalid_message(cql, KEYSPACE_PER_TEST, f"Aggregate name '{funcName}' is invalid",
-                                   " CREATE AGGREGATE IF NOT EXISTS " + f'{KEYSPACE_PER_TEST}."{funcName}"' + "(text, text)\n" +
-                                   " SFUNC func\n" +
-                                   " STYPE map<text,bigint>\n" +
-                                   " INITCOND { };")
+            # Scylla only forbids '/' in function names. Unlike Cassandra, it
+            # deliberately allows '[' and ']', which are safe in its encoding
+            # of a function's auth resource (test_permissions.py's
+            # test_udf_permissions_quoted_names checks such a function).
+            if '/' in funcName or not is_scylla(cql):
+                assert_invalid_message(cql, KEYSPACE_PER_TEST, f"Aggregate name '{funcName}' is invalid",
+                                       " CREATE AGGREGATE IF NOT EXISTS " + f'{KEYSPACE_PER_TEST}."{funcName}"' + "(text, text)\n" +
+                                       " SFUNC func\n" +
+                                       " STYPE map<text,bigint>\n" +
+                                       " INITCOND { };")

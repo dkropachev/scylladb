@@ -151,13 +151,21 @@ class thread_local_storage:
     def get(self, name):
         """The selected thread's instance of the thread-local variable `name`."""
         name = name.lstrip(':')
+        symbol = self._lookup_symbol(name)
+        # parse_and_eval expands many CUs; a symbol lookup is far cheaper.
+        if symbol is not None:
+            try:
+                value = symbol.value(gdb.selected_frame())
+                if not value.is_optimized_out:
+                    return value
+            except gdb.error:
+                pass
         try:
             value = gdb.parse_and_eval("'{}'".format(name))
             if not value.is_optimized_out:
                 return value
         except gdb.error:
             pass
-        symbol = self._lookup_symbol(name)
         if symbol is None:
             raise gdb.error('No symbol "{}" in current context.'.format(name))
         address = self._block_address() + self._offset_of(symbol)
@@ -717,7 +725,7 @@ class std_unordered_set:
         while p:
             pc = p.cast(self.node_ptr_type)
             pc = deref_libcpp_hashtable_nodes_data_member(pc)
-            pc = p.cast(self.value_ptr_type)
+            pc = pc.cast(self.value_ptr_type)
             yield pc.dereference()
             p = p['_M_nxt']
 
@@ -2161,7 +2169,7 @@ def find_vptrs():
             continue
         objsize = int(pool.dereference()['_object_size'])
         span_size = pages[idx]['span_size'] * page_size
-        for idx2 in range(0, int(span_size / objsize) + 1):
+        for idx2 in range(int(span_size) // objsize):
             obj_addr = mem_start + idx * page_size + idx2 * objsize
             vptr = obj_addr.reinterpret_cast(vptr_type).dereference()
             if is_vptr(vptr):
@@ -3316,18 +3324,19 @@ names = {}  # addr (int) -> name (str)
 
 
 def resolve(addr, cache=True, startswith=None):
+    addr = int(addr)  # gdb.Value hashes by identity, so it would never hit the cache
     if addr in names:
-        return names[addr]
+        name = names[addr]
+    else:
+        infosym = gdb.execute('info symbol 0x%x' % (addr), False, True)
+        if infosym.startswith('No symbol'):
+            return None
 
-    infosym = gdb.execute('info symbol 0x%x' % (addr), False, True)
-    if infosym.startswith('No symbol'):
-        return None
-
-    name = infosym[:infosym.find('in section')]
+        name = infosym[:infosym.find('in section')]
+        if cache:
+            names[addr] = name
     if startswith and not name.startswith(startswith):
         return None
-    if cache:
-        names[addr] = name
     return name
 
 
@@ -4773,10 +4782,29 @@ class scylla_cache(gdb.Command):
             gdb.write("\n")
 
 
+def sstables_in_set(sstable_set, table_name):
+    """Yields pointers to the sstables of a sstables::sstable_set value."""
+    impl = downcast_vptr(std_unique_ptr(sstable_set['_impl']).get()).dereference()
+    impl_type = str(impl.type.strip_typedefs())
+    if impl_type == 'sstables::compound_sstable_set':
+        for s in std_vector(impl['_sets']):
+            yield from sstables_in_set(seastar_lw_shared_ptr(s).get().dereference(), table_name)
+    elif impl_type == 'sstables::time_series_sstable_set':
+        for _, sst in std_map(seastar_lw_shared_ptr(impl['_sstables']).get().dereference()):
+            yield seastar_lw_shared_ptr(sst).get()
+    elif impl_type == 'replica::tablet_sstable_set':
+        for _, tablet_set in absl_container(impl['_sstable_sets']):
+            yield from sstables_in_set(seastar_lw_shared_ptr(tablet_set).get().dereference(), table_name)
+    elif impl_type == 'sstables::partitioned_sstable_set':
+        for sst in std_unordered_set(seastar_lw_shared_ptr(impl['_all']).get().dereference()):
+            yield seastar_lw_shared_ptr(sst).get()
+    else:
+        gdb.write('warning: unsupported sstable_set implementation %s, skipping table %s\n' % (impl_type, table_name))
+
+
 def find_sstables_attached_to_tables():
     for table in for_each_table():
-        for sst_ptr in std_unordered_set(seastar_lw_shared_ptr(seastar_lw_shared_ptr(table['_sstables']).get()['_all']).get().dereference()):
-            yield seastar_lw_shared_ptr(sst_ptr).get()
+        yield from sstables_in_set(seastar_lw_shared_ptr(table['_sstables']).get().dereference(), schema_ptr(table['_schema']).table_name())
 
 
 def find_sstables():
@@ -6719,7 +6747,7 @@ class scylla_prepared_statements(gdb.Command):
             try:
                 return raw_stmt.decode("utf-8", "replace")
             except Exception as e:
-                gdb.write("try_decode(): falied to decode raw statement: {}\n".format(e))
+                gdb.write("try_decode(): failed to decode raw statement: {}\n".format(e))
                 return str(raw_stmt)
 
         qp = sharded(gdb.parse_and_eval("debug::the_query_processor").dereference()).local()

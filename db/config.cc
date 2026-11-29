@@ -37,6 +37,7 @@
 #include "audit/audit_rule.hh"
 #include "audit/audit.hh"
 #include "config.hh"
+#include "locator/abstract_replication_strategy.hh"
 #include "extensions.hh"
 #include "sstables/compressor.hh"
 #include "utils/log.hh"
@@ -942,7 +943,7 @@ db::config::config(std::shared_ptr<db::extensions> exts)
         "* batch: Used with commitlog_sync_batch_window_in_ms (Default: disabled ``**``) to control how long Scylla waits for other writes before performing a sync. When using this method, writes are not acknowledged until fsynced to disk.\n"
         "\n"
         "Related information: Durability")
-    , commitlog_segment_size_in_mb(this, "commitlog_segment_size_in_mb", value_status::Used, 64,
+    , commitlog_segment_size_in_mb(this, "commitlog_segment_size_in_mb", value_status::Used, 32,
         "Sets the size of the individual commitlog file segments. A commitlog segment may be archived, deleted, or recycled after all its data has been flushed to SSTables. This amount of data can potentially include commitlog segments from every table in the system. The default size is usually suitable for most commitlog archiving, but if you want a finer granularity, 8 or 16 MB is reasonable. See Commit log archive configuration.\n"
         "\n"
         "Related information: Commit log archive configuration")
@@ -966,13 +967,17 @@ db::config::config(std::shared_ptr<db::extensions> exts)
     , commitlog_reuse_segments(this, "commitlog_reuse_segments", value_status::Unused, true,
         "Whether or not to reuse commitlog segments when finished instead of deleting them. Can improve commitlog latency on some file systems.\n")
     , commitlog_flush_threshold_in_mb(this, "commitlog_flush_threshold_in_mb", value_status::Used, -1,
-        "Threshold for commitlog disk usage. When used disk space goes above this value, Scylla initiates flushes of memtables to disk for the oldest commitlog segments, removing those log segments. Adjusting this affects disk usage vs. write latency. Default is (approximately) commitlog_total_space_in_mb - <num shards>*commitlog_segment_size_in_mb.")
+        "Threshold for commitlog disk usage. When used disk space goes above this value, Scylla initiates flushes of memtables to disk for the oldest commitlog segments, removing those log segments. Adjusting this affects disk usage vs. write latency. Default is half of commitlog_total_space_in_mb.")
     , commitlog_use_o_dsync(this, "commitlog_use_o_dsync", value_status::Used, true,
         "Whether or not to use O_DSYNC mode for commitlog segments IO. Can improve commitlog latency on some file systems.\n")
     , commitlog_use_hard_size_limit(this, "commitlog_use_hard_size_limit", value_status::Deprecated, true,
         "Whether or not to use a hard size limit for commitlog disk usage. Default is true. Enabling this can cause latency spikes, whereas disabling this can lead to occasional disk usage peaks.\n")
     , commitlog_use_fragmented_entries(this, "commitlog_use_fragmented_entries", value_status::Used, true,
         "Whether or not to allow commitlog entries to fragment across segments, allowing for larger entry sizes.\n")
+    , strongly_consistent_tables_start_on_damaged_commitlog(this, "strongly_consistent_tables_start_on_damaged_commitlog", value_status::Used, false,
+        "Whether or not to start when commitlog replay could not read a segment in full while this shard hosts strongly consistent raft groups. "
+        "The unread bytes may have held raft batches the node already acknowledged, so starting can drop committed entries and diverge the replica from the quorum. "
+        "Set it only to recover a node that cannot start because an intact segment is reported damaged.\n")
     /**
     * @Group Compaction settings
     * @GroupDescription Related information: Configuring compaction
@@ -1063,9 +1068,8 @@ db::config::config(std::shared_ptr<db::extensions> exts)
     * @Group Advanced initialization properties
     * @GroupDescription Properties for advanced users or properties that are less commonly used.
     */
-    , auto_bootstrap(this, "auto_bootstrap", value_status::Used, true,
-        "This setting has been removed from default configuration. It makes new (non-seed) nodes automatically migrate the right data to themselves. Do not set this to false unless you really know what you are doing.\n"
-        "Related information: Initializing a multiple node cluster (single data center) and Initializing a multiple node cluster (multiple data centers).")
+    , auto_bootstrap(this, "auto_bootstrap", value_status::Deprecated, true,
+        "Ignored. Scylla no longer supports joining a new node to the cluster without bootstrapping it.")
     , batch_size_warn_threshold_in_kb(this, "batch_size_warn_threshold_in_kb", value_status::Used, 128,
         "Log WARN on any batch size exceeding this value in kilobytes. Caution should be taken on increasing the size of this threshold as it can lead to node instability.")
     , batch_size_fail_threshold_in_kb(this, "batch_size_fail_threshold_in_kb", value_status::Used, 1024,
@@ -1310,7 +1314,7 @@ db::config::config(std::shared_ptr<db::extensions> exts)
         "Maximum concurrency allowed for sending hints. The concurrency is divided across shards and rounded up if not divisible by the number of shards. By default (or when set to 0), concurrency of 8*shard_count will be used.")
     , hinted_handoff_throttle_in_kb(this, "hinted_handoff_throttle_in_kb", value_status::Unused, 1024,
         "Maximum throttle per delivery thread in kilobytes per second. This rate reduces proportionally to the number of nodes in the cluster. For example, if there are two nodes in the cluster, each delivery thread will use the maximum rate. If there are three, each node will throttle to half of the maximum, since the two nodes are expected to deliver hints simultaneously.")
-    , max_hint_window_in_ms(this, "max_hint_window_in_ms", value_status::Used, 10800000,
+    , max_hint_window_in_ms(this, "max_hint_window_in_ms", liveness::LiveUpdate, value_status::Used, 10800000,
         "Maximum amount of time that hints are generates hints for an unresponsive node. After this interval, new hints are no longer generated until the node is back up and responsive. If the node goes down again, a new interval begins. This setting can prevent a sudden demand for resources when a node is brought back online and the rest of the cluster attempts to replay a large volume of hinted writes.\n"
         "\n"
         "Related information: Failure detection and recovery")
@@ -1348,7 +1352,8 @@ db::config::config(std::shared_ptr<db::extensions> exts)
     , vector_store_unreachable_node_detection_time_in_ms(this, "vector_store_unreachable_node_detection_time_in_ms", liveness::LiveUpdate, value_status::Used, 3000,
         "Time in milliseconds for detecting an unreachable vector store node. This value is applied to the TCP connect timeout, keepalive parameters, TCP_USER_TIMEOUT, "
         "and the deadline of the health-check request used to detect that an unreachable node became available again. "
-        "When any of these mechanisms detects that a node is unreachable within this window, the client fails over to the next available vector store node.")
+        "When any of these mechanisms detects that a node is unreachable within this window, the client fails over to the next available vector store node. "
+        "Keepalive can't detect an unreachable node in less than 2 seconds, so with a smaller value it uses 2 seconds.")
     , vector_store_encryption_options(this, "vector_store_encryption_options", value_status::Used, {},
         "Options for encrypted connections to the vector store. These options are used for HTTPS URIs in `vector_store_primary_uri` and `vector_store_secondary_uri`. The available options are:\n"
         "* truststore: (Default: <not set, use system truststore>) Location of the truststore containing the trusted certificate for authenticating remote servers.")
@@ -1540,7 +1545,7 @@ db::config::config(std::shared_ptr<db::extensions> exts)
     , sstable_compression_dictionaries_memory_budget_fraction(this, "sstable_compression_dictionaries_memory_budget_fraction", liveness::LiveUpdate, value_status::Used, 0.01,
         "Fall back to compression without dictionaries if RAM usage by dictionaries is greater or equal to this fraction of the shard's memory.")
     , sstable_compression_dictionaries_retrain_period_in_seconds(this, "sstable_compression_dictionaries_retrain_period_in_seconds", liveness::LiveUpdate, value_status::Used, 86400,
-        "Minimum age of the current compression dictionary before another dictionary for this table is trained.")
+        "Minimum age of the current compression dictionary (or of the last check which confirmed that it is still good enough) before another dictionary for this table is trained.")
     , sstable_compression_dictionaries_autotrainer_tick_period_in_seconds(this, "sstable_compression_dictionaries_autotrainer_tick_period_in_seconds", liveness::LiveUpdate, value_status::Used, 900,
         "The period with which automatic dictionary training is attempted.")
     , sstable_compression_dictionaries_min_training_dataset_bytes(this, "sstable_compression_dictionaries_min_training_dataset_bytes", liveness::LiveUpdate, value_status::Used, 1*1024*1024*1024,
@@ -1843,6 +1848,12 @@ db::config::config(std::shared_ptr<db::extensions> exts)
         "Sets the maximum difference in percentages between the most loaded and least loaded nodes, below which the load balancer considers nodes balanced.")
     , minimal_tablet_size_for_balancing(this, "minimal_tablet_size_for_balancing", liveness::LiveUpdate, value_status::Used, service::default_target_tablet_size / 100,
         "Sets the minimal tablet size for the load balancer. For any tablet smaller than this, the balancer will use this size instead of the actual tablet size.")
+    , tablet_transition_abort_grace_period_in_seconds(this, "tablet_transition_abort_grace_period_in_seconds", liveness::LiveUpdate, value_status::Used, 0,
+        "Default grace period given to in-flight tablet transitions when disabling tablet balancing. Transitions which can "
+        "still be cancelled after it, tablet repairs included, are cancelled; the others are waited for. A cancelled repair "
+        "drops its tablets from the repair request without reporting them as failed. Cancelling a transition which was "
+        "adding a replica leaves that tablet below its replication factor until balancing is enabled again. Callers of the "
+        "API can pass their own grace period, which overrides this. 0, the default, cancels nothing.")
     /**
     * @Group Ungrouped properties
     */
